@@ -268,6 +268,7 @@ pub async fn auth_middleware(
         scheme: verified.scheme,
         authorized_group: Some(group_id.clone()),
         zklogin: verified.zklogin,
+        multisig: verified.multisig,
     };
 
     // Reconstruct request with original body and auth context, then forward to handler

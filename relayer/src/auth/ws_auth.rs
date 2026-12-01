@@ -124,6 +124,7 @@ pub async fn authenticate_ws_upgrade(
         scheme: verified.scheme,
         public_key: verified.public_key,
         zklogin: verified.zklogin,
+        multisig: verified.multisig,
     })
 }
 
@@ -219,6 +220,7 @@ pub async fn authenticate_user_ws_upgrade(
         scheme: verified.scheme,
         public_key: verified.public_key,
         zklogin: verified.zklogin,
+        multisig: verified.multisig,
     })
 }
 

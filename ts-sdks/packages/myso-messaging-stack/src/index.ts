@@ -149,3 +149,11 @@ export * from './anchors.js';
 export * from './room-evidence.js';
 
 export * from './room-history.js';
+export {
+	MULTISIG_PUBLIC_KEY_HEX,
+	multisigMemberRawSignature,
+	parseSingleMemberMultisig,
+	verifyMultisigEd25519Member,
+	verifyMultisigStoredKey,
+} from './multisig.js';
+export type { MultisigMemberSignature } from './multisig.js';

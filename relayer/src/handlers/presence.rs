@@ -111,6 +111,7 @@ mod tests {
             scheme: crate::auth::schemes::SignatureScheme::Ed25519,
             authorized_group: None,
             zklogin: false,
+            multisig: None,
         }
     }
 

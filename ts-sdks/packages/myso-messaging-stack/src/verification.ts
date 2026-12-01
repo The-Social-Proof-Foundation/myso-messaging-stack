@@ -11,6 +11,7 @@ import {
 import { fromHex, toHex } from '@socialproof/myso/utils';
 import { publicKeyFromMySoBytes, verifyPersonalMessageSignature } from '@socialproof/myso/verify';
 import type { Attachment } from './attachments/types.js';
+import { MULTISIG_FLAG, multisigMemberRawSignature, verifyMultisigStoredKey } from './multisig.js';
 
 export interface SignedMessageAttribution {
 	principalOwner?: string;
@@ -124,6 +125,10 @@ export async function signMessageContent(
 	const canonicalBytes = buildCanonicalMessage(params);
 	const { signature } = await signer.signPersonalMessage(canonicalBytes);
 	const parsed = parseSerializedSignature(signature);
+	// Multisig (social account): the relayer checks the member key that signed the request.
+	if (parsed.signatureScheme === 'MultiSig') {
+		return toHex(multisigMemberRawSignature(signature));
+	}
 	if (!parsed.signature) {
 		throw new Error(
 			'Unsupported signature scheme: only keypair signatures (Ed25519, Secp256k1, Secp256r1) are supported',
@@ -143,7 +148,10 @@ export interface VerifyMessageSenderParams {
 	senderAddress: string;
 	/** Hex-encoded 64-byte raw signature. */
 	signature: string;
-	/** Hex-encoded public key with scheme flag prefix (as returned by the relayer). */
+	/**
+	 * Hex-encoded public key with scheme flag prefix (as returned by the relayer). Multisig
+	 * senders use the `03` form: `03 || member index || signing key || BCS(MultiSigPublicKey)`.
+	 */
 	publicKey: string;
 	sharedPostAddress?: string;
 	transferDigest?: string;
@@ -175,6 +183,10 @@ export async function verifyMessageSender(params: VerifyMessageSenderParams): Pr
 		// Reconstruct the serialized signature from raw components.
 		const rawSig = fromHex(params.signature);
 		const pubKeyBytes = fromHex(params.publicKey);
+
+		if (pubKeyBytes[0] === MULTISIG_FLAG) {
+			return await verifyMultisigStoredKey(canonicalBytes, rawSig, pubKeyBytes, params.senderAddress);
+		}
 
 		// First byte is the scheme flag.
 		const flag = pubKeyBytes[0] as keyof typeof SIGNATURE_FLAG_TO_SCHEME;

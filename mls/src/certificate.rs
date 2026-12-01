@@ -36,7 +36,8 @@ pub struct DeviceCertificate {
     pub issued_at_ms: i64,
     /// v1: wallet signature (request-auth hex). v2: hex ed25519 signature by `authority_key`.
     pub sig: String,
-    /// v1: flagged hex (`00…` ed25519) or `05` (zkLogin). v2: [`AUTHORITY_SIGNER`].
+    /// v1: flagged hex (`00…` ed25519), `05` (zkLogin) or `03` (multisig social account).
+    /// v2: [`AUTHORITY_SIGNER`].
     pub signer_key: String,
     /// v2 only: hex ed25519 authority public key (registered on-chain).
     #[serde(default, skip_serializing_if = "Option::is_none")]

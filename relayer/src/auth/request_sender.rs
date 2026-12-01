@@ -2,8 +2,10 @@
 //!
 //! Plain keys (ed25519 / secp256k1 / secp256r1) keep their exact existing checks: the signature
 //! must verify and the key must derive `sender_address`. A `public_key` of just `05` marks a
-//! zkLogin request, verified by [`super::zklogin`].
+//! zkLogin request, verified by [`super::zklogin`]; just `03` marks a multisig request (social
+//! accounts), verified by [`super::multisig`].
 
+use super::multisig::{self, MultisigSender, MULTISIG_FLAG};
 use super::schemes::SignatureScheme;
 use super::signature::{verify_address_matches_pubkey, verify_signature};
 use super::types::AuthError;
@@ -19,6 +21,8 @@ pub enum RequestKey {
     },
     /// `05`: the signature field carries a full serialized zkLogin signature.
     ZkLogin,
+    /// `03`: the signature field carries a full serialized multisig signature.
+    MultiSig,
 }
 
 /// A request sender whose signature checked out.
@@ -28,6 +32,8 @@ pub struct VerifiedSender {
     pub scheme: SignatureScheme,
     pub public_key: Vec<u8>,
     pub zklogin: bool,
+    /// Set for a multisig sender: which member signed and the multisig public key.
+    pub multisig: Option<MultisigSender>,
 }
 
 /// Parses the flagged `public_key` bytes. Errors match the previous inline checks.
@@ -44,6 +50,14 @@ pub fn parse_request_key(public_key_with_flag: &[u8]) -> Result<RequestKey, Auth
             ));
         }
         return Ok(RequestKey::ZkLogin);
+    }
+    if flag == MULTISIG_FLAG {
+        if public_key_with_flag.len() != 1 {
+            return Err(AuthError::InvalidPublicKeyFormat(
+                "multisig public_key must be the flag byte 03 only".to_string(),
+            ));
+        }
+        return Ok(RequestKey::MultiSig);
     }
     let scheme = SignatureScheme::from_flag(flag).ok_or_else(|| {
         AuthError::InvalidPublicKeyFormat(format!("Unknown signature scheme flag: 0x{flag:02x}"))
@@ -78,6 +92,7 @@ pub async fn verify_request_sender(
                 scheme: *scheme,
                 public_key: public_key.clone(),
                 zklogin: false,
+                multisig: None,
             })
         }
         RequestKey::ZkLogin => {
@@ -88,6 +103,16 @@ pub async fn verify_request_sender(
                 scheme: sender.scheme,
                 public_key: sender.ephemeral_public_key,
                 zklogin: true,
+                multisig: None,
+            })
+        }
+        RequestKey::MultiSig => {
+            let sender = multisig::verify(message, signature, sender_address).await?;
+            Ok(VerifiedSender {
+                scheme: sender.scheme,
+                public_key: sender.public_key.clone(),
+                zklogin: false,
+                multisig: Some(sender),
             })
         }
     }
@@ -118,6 +143,15 @@ mod tests {
         ));
         assert!(matches!(
             parse_request_key(&[]),
+            Err(AuthError::InvalidPublicKeyFormat(_))
+        ));
+    }
+
+    #[test]
+    fn multisig_marker_is_flag_only() {
+        assert_eq!(parse_request_key(&[0x03]).unwrap(), RequestKey::MultiSig);
+        assert!(matches!(
+            parse_request_key(&[0x03, 1]),
             Err(AuthError::InvalidPublicKeyFormat(_))
         ));
     }

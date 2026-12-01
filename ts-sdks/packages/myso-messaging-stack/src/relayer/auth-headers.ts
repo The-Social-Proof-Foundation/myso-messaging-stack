@@ -5,6 +5,8 @@ import type { Signer } from '@socialproof/myso/cryptography';
 import { parseSerializedSignature } from '@socialproof/myso/cryptography';
 import { fromBase64, toHex } from '@socialproof/myso/utils';
 
+import { MULTISIG_PUBLIC_KEY_HEX } from '../multisig.js';
+
 /** `public_key` the relayer reads as "the signature is a full zkLogin signature". */
 export const ZKLOGIN_PUBLIC_KEY_HEX = '05';
 
@@ -27,12 +29,21 @@ export async function signAndCreateAuthHeaders(
 	messageBytes: Uint8Array,
 ): Promise<Record<string, string>> {
 	const { signature } = await signer.signPersonalMessage(messageBytes);
+	const scheme = parseSerializedSignature(signature).signatureScheme;
 	// zkLogin: the relayer verifies the whole signature (proof + ephemeral signature) and
 	// authenticates the zkLogin address, so send it intact with the `05` marker.
-	if (parseSerializedSignature(signature).signatureScheme === 'ZkLogin') {
+	if (scheme === 'ZkLogin') {
 		return {
 			'x-signature': toHex(fromBase64(signature)),
 			'x-public-key': ZKLOGIN_PUBLIC_KEY_HEX,
+		};
+	}
+	// Multisig (social account): the relayer checks the multisig hashes to the sender and the one
+	// member signature, so send the whole signature with the `03` marker.
+	if (scheme === 'MultiSig') {
+		return {
+			'x-signature': toHex(fromBase64(signature)),
+			'x-public-key': MULTISIG_PUBLIC_KEY_HEX,
 		};
 	}
 	const rawSig = extractRawSignature(signature);

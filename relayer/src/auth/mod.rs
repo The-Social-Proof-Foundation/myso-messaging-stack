@@ -1,6 +1,7 @@
 //! Authentication and authorization module.
 //! - Ed25519, Secp256k1, Secp256r1 signature verification
 //! - zkLogin request auth (chain-verified proof, see `zklogin`)
+//! - Multisig request auth for social accounts (see `multisig`)
 //! - MySo wallet address derivation from public keys (Blake2b-256)
 //! - Permission types matching the Groups SDK smart contract
 //! - Membership store trait with in-memory implementation (synced from Groups SDK events)
@@ -10,6 +11,7 @@ pub mod internal_sync;
 pub mod membership;
 pub mod membership_postgres;
 pub mod middleware;
+pub mod multisig;
 pub mod permissions;
 pub mod request_sender;
 pub mod schemes;

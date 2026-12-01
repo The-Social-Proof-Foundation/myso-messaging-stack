@@ -1,18 +1,15 @@
 // Copyright (c) The Social Proof Foundation, LLC.
 // SPDX-License-Identifier: Apache-2.0
 
-// Passkey message backup (E2EE M8) on the real `myso-mls` WASM.
+// Message backup (E2EE M8) on the real `myso-mls` WASM.
 
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 
 import { Ed25519Keypair } from '@socialproof/myso/keypairs/ed25519';
-import { toHex } from '@socialproof/myso/utils';
 import { describe, expect, it } from 'vitest';
 
 import {
-	backupPrfSalt,
-	BACKUP_PRF_LABEL,
 	deriveBackupKey,
 	openBackupSegment,
 	sealBackupSegment,
@@ -25,29 +22,29 @@ const pkg = new URL('../../../../../mls/pkg-node/myso_mls.js', import.meta.url).
 const wasm = existsSync(pkg) ? (createRequire(import.meta.url)(pkg) as MlsWasmModule) : null;
 const GROUP = '0x' + 'b8'.repeat(32);
 
-const prfA = new Uint8Array(32).fill(0xa1);
-const prfB = new Uint8Array(32).fill(0xb2);
+const seedA = new Uint8Array(32).fill(0xa1);
+const seedB = new Uint8Array(32).fill(0xb2);
 
 describe('backup key + segments', () => {
-	it('uses the documented PRF salt and binds keys to the wallet', async () => {
-		const salt = await backupPrfSalt();
-		const expected = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(BACKUP_PRF_LABEL)));
-		expect(toHex(salt)).toBe(toHex(expected));
-		const a1 = await deriveBackupKey(prfA, '0xAAA');
-		expect(a1).toEqual(await deriveBackupKey(prfA, '0xaaa')); // deterministic, case-insensitive
+	it('derives from the account seed and binds keys to the wallet', async () => {
+		const a1 = await deriveBackupKey(seedA, '0xAAA');
+		expect(a1).toEqual(await deriveBackupKey(seedA, '0xaaa')); // deterministic, case-insensitive
 		expect(a1.keyId).toHaveLength(32);
-		expect((await deriveBackupKey(prfA, '0xbbb')).keyHex).not.toBe(a1.keyHex); // per wallet
-		expect((await deriveBackupKey(prfB, '0xaaa')).keyId).not.toBe(a1.keyId); // per passkey
+		expect((await deriveBackupKey(seedA, '0xbbb')).keyHex).not.toBe(a1.keyHex); // per wallet
+		expect((await deriveBackupKey(seedB, '0xaaa')).keyId).not.toBe(a1.keyId); // per seed
+		// Known answer, shared with iOS (HKDF-SHA256, salt mysocial/messaging-backup/v2).
+		expect(a1.keyHex).toBe('ae77944967e97f0b0b8707db8ebe32e63feebae21a142f8f0973278dd69c3fa2');
+		expect(a1.keyId).toBe('083fab52f47719b7f6cfee27165dd399');
 		await expect(deriveBackupKey(new Uint8Array(16), '0xaaa')).rejects.toThrow();
 	});
 
 	it('round-trips, and rejects the wrong key, wallet, or tampering', async () => {
-		const key = await deriveBackupKey(prfA, '0xaaa');
+		const key = await deriveBackupKey(seedA, '0xaaa');
 		const payload = new TextEncoder().encode('{"v":1,"groups":{}}');
 		const seg = await sealBackupSegment(key, '0xaaa', payload);
 		expect(new TextDecoder().decode(seg.slice(0, 4))).toBe('MBK1');
 		expect(await openBackupSegment(key, '0xaaa', seg)).toEqual(payload);
-		expect(await openBackupSegment(await deriveBackupKey(prfB, '0xaaa'), '0xaaa', seg)).toBeNull();
+		expect(await openBackupSegment(await deriveBackupKey(seedB, '0xaaa'), '0xaaa', seg)).toBeNull();
 		expect(await openBackupSegment(key, '0xbbb', seg)).toBeNull(); // AAD binds the wallet
 		const bad = seg.slice();
 		bad[bad.length - 1]! ^= 1;
@@ -78,7 +75,7 @@ describe.skipIf(!wasm)('MLS message backup (real WASM)', () => {
 		await phone.session.storeOwn(GROUP, row(1, 'one'));
 		await phone.session.storeOwn(GROUP, row(2, 'two'));
 
-		const first = await phone.session.enableBackup(prfA);
+		const first = await phone.session.enableBackup(seedA);
 		expect(first).toMatchObject({ restored: 0, backedUp: 2 });
 		expect(await phone.session.backupNow()).toBe(0); // nothing new
 		await phone.session.storeOwn(GROUP, row(3, 'three'));
@@ -89,7 +86,7 @@ describe.skipIf(!wasm)('MLS message backup (real WASM)', () => {
 
 		// Phone lost. A new device with the same passkey gets everything back.
 		const tablet = await device(relayer, kp, 'tablet');
-		const restored = await tablet.session.enableBackup(prfA);
+		const restored = await tablet.session.enableBackup(seedA);
 		expect(restored.restored).toBe(3);
 		expect(restored.backedUp).toBe(0); // doesn't re-upload what the backup already holds
 		const texts = (await tablet.store.listRows(GROUP, { limit: 50 })).map((r) => new TextDecoder().decode(r.encryptedText));
@@ -103,17 +100,17 @@ describe.skipIf(!wasm)('MLS message backup (real WASM)', () => {
 		const kp = Ed25519Keypair.generate();
 		const a = await device(relayer, kp, 'a');
 		await a.session.storeOwn(GROUP, row(1, 'secret'));
-		await a.session.enableBackup(prfA);
+		await a.session.enableBackup(seedA);
 
 		const otherPasskey = await device(relayer, kp, 'b');
-		expect((await otherPasskey.session.enableBackup(prfB)).restored).toBe(0);
+		expect((await otherPasskey.session.enableBackup(seedB)).restored).toBe(0);
 		const otherWallet = await device(relayer, Ed25519Keypair.generate(), 'c');
-		expect((await otherWallet.session.enableBackup(prfA)).restored).toBe(0);
+		expect((await otherWallet.session.enableBackup(seedA)).restored).toBe(0);
 
 		await a.session.disableBackup({ deleteRemote: true });
 		expect(await a.session.backupKey()).toBeNull();
 		expect(await a.session.backupNow()).toBe(0);
 		const fresh = await device(relayer, kp, 'd');
-		expect((await fresh.session.enableBackup(prfA)).restored).toBe(0);
+		expect((await fresh.session.enableBackup(seedA)).restored).toBe(0);
 	});
 });

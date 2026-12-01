@@ -1267,8 +1267,8 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 		signer: Signer;
 		deviceId: string;
 		/**
-		 * zkLogin certificate check via a fullnode (`verifyZkloginSignature`): resolve its
-		 * `success`, throw when unreachable. Defaults to this client's own fullnode.
+		 * zkLogin (and zkLogin-member multisig) certificate check via a fullnode (`verifySignature`):
+		 * resolve its `success`, throw when unreachable. Defaults to this client's own fullnode.
 		 */
 		verifyZkLogin?: (message: Uint8Array, signatureHex: string, wallet: string) => Promise<boolean>;
 		/**
@@ -1302,12 +1302,15 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 					verifyZkLogin:
 						options.verifyZkLogin ??
 						(async (message, signatureHex, address) => {
-							const res = await core.verifyZkLoginSignature({
+							const input = {
 								bytes: toBase64(message),
 								signature: toBase64(fromHex(signatureHex)),
-								intentScope: 'PersonalMessage',
+								intentScope: 'PersonalMessage' as const,
 								address,
-							});
+							};
+							// `verifySignature` (GraphQL / gRPC) also takes multisig social accounts.
+							const generic = (core as { verifySignature?: typeof core.verifyZkLoginSignature }).verifySignature;
+							const res = generic ? await generic.call(core, input) : await core.verifyZkLoginSignature(input);
 							return res.success;
 						}),
 					currentEpoch: async () => BigInt((await core.getCurrentSystemState()).systemState.epoch),

@@ -191,6 +191,7 @@ pub async fn wallet_auth_middleware(
         scheme: verified.scheme,
         authorized_group: None,
         zklogin: verified.zklogin,
+        multisig: verified.multisig,
     };
 
     let mut request = Request::from_parts(parts, Body::from(body_bytes));

@@ -14,6 +14,7 @@ import { Ed25519PublicKey } from '@socialproof/myso/keypairs/ed25519';
 import { fromHex, toHex } from '@socialproof/myso/utils';
 import { computeZkLoginAddressFromSeed, parseZkLoginSignature } from '@socialproof/myso/zklogin';
 
+import { MULTISIG_PUBLIC_KEY_HEX, parseSingleMemberMultisig, verifyMultisigEd25519Member } from '../multisig.js';
 import { registryKeyIsValid, type MlsDeviceRecord, type MlsDeviceRegistryReader } from './registry.js';
 import type { MlsCertificateStatus, MlsDeviceCertificate, MlsStateStore } from './types.js';
 
@@ -24,8 +25,9 @@ const ZKLOGIN_FLAG = 0x05;
 export type CertificateVerifier = (cert: MlsDeviceCertificate) => Promise<MlsCertificateStatus>;
 
 /**
- * zkLogin check through a fullnode (never the relayer). Resolve `{ success }` from
- * `verifyZkLoginSignature`; throw when the fullnode can't be reached (→ `unknown`).
+ * zkLogin check through a fullnode (never the relayer). Resolve `{ success }` from GraphQL
+ * `verifySignature`; throw when the fullnode can't be reached (→ `unknown`). Also called with a
+ * full multisig signature (hex, flag `03`) whose signing member is zkLogin.
  */
 export type ZkLoginVerifyHook = (message: Uint8Array, signatureHex: string, wallet: string) => Promise<boolean>;
 
@@ -134,8 +136,48 @@ async function verifyZkLogin(
 }
 
 /**
+ * Multisig (`signer_key` `03`, social accounts): `sig` is the full serialized multisig. The
+ * multisig key must hash to the wallet. An Ed25519 member is checked locally; a zkLogin member
+ * goes through `verifyZkLogin` (a fullnode), with the same `max_epoch` rule as zkLogin.
+ */
+async function verifyMultisig(
+	cert: MlsDeviceCertificate,
+	message: Uint8Array,
+	options: CertificateVerifierOptions,
+): Promise<MlsCertificateStatus> {
+	let serialized: string;
+	let maxEpoch: bigint | null = null;
+	try {
+		const full = fromHex(cert.sig);
+		if (full[0] !== 0x03) return 'invalid';
+		serialized = btoa(String.fromCharCode(...full));
+		const member = parseSingleMemberMultisig(serialized);
+		if (member.scheme === 'ZkLogin') maxEpoch = BigInt(parseZkLoginSignature(member.signature.slice(1)).maxEpoch);
+	} catch {
+		return 'invalid';
+	}
+	const local = await verifyMultisigEd25519Member(message, serialized, cert.wallet);
+	if (local !== null) return local ? 'valid' : 'invalid';
+	if (!options.verifyZkLogin) return 'unknown';
+	let success: boolean;
+	try {
+		success = await options.verifyZkLogin(message, cert.sig, cert.wallet);
+	} catch {
+		return 'unknown';
+	}
+	if (success) return 'valid';
+	if (!options.currentEpoch || maxEpoch === null) return 'unknown';
+	try {
+		return maxEpoch < (await options.currentEpoch()) ? 'unknown' : 'invalid';
+	} catch {
+		return 'unknown';
+	}
+}
+
+/**
  * Default verifier: ed25519 locally (signature + key derives the wallet); zkLogin (`signer_key`
- * `05`) checks the address binding locally and the proof through `verifyZkLogin` (a fullnode).
+ * `05`) checks the address binding locally and the proof through `verifyZkLogin` (a fullnode);
+ * multisig (`signer_key` `03`) as in {@link verifyMultisig}.
  */
 export function createCertificateVerifier(
 	canonical: (c: MlsDeviceCertificate) => string,
@@ -150,6 +192,7 @@ export function createCertificateVerifier(
 		} catch {
 			return 'invalid';
 		}
+		if (cert.signer_key === MULTISIG_PUBLIC_KEY_HEX) return verifyMultisig(cert, message, opts);
 		return cert.signer_key === '05' ? verifyZkLogin(cert, message, opts) : verifyEd25519(cert, message);
 	};
 }

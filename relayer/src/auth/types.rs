@@ -21,12 +21,20 @@ pub struct AuthContext {
     /// The sender authenticated with a zkLogin proof. `public_key` / `scheme` are then the
     /// proof's ephemeral key, which does not derive `sender_address`.
     pub zklogin: bool,
+
+    /// The sender is a multisig account (social account). `public_key` / `scheme` are then the
+    /// signing member's key (the phrase key, or a zkLogin proof's ephemeral key).
+    pub multisig: Option<crate::auth::multisig::MultisigSender>,
 }
 
 impl AuthContext {
     /// Flagged key stored with a message. zkLogin senders store `05 || ephemeral key` so clients
     /// can tell the sender was proven by the relayer's zkLogin check, not by key derivation.
+    /// Multisig senders store the `03` form (see [`crate::auth::multisig::stored_public_key`]).
     pub fn stored_public_key(&self) -> Vec<u8> {
+        if let Some(multisig) = &self.multisig {
+            return crate::auth::multisig::stored_public_key(multisig);
+        }
         let flag = if self.zklogin {
             crate::auth::zklogin::ZKLOGIN_FLAG
         } else {

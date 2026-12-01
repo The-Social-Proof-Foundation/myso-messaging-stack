@@ -2,41 +2,35 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Passkey message backup (E2EE M8).
+ * Message backup (E2EE M8).
  *
  * MLS keys are single use, so a device's readable history lives only on that device (plus copies
  * synced to its other devices). This optional backup keeps it recoverable on a brand-new device:
  *
- * - **Key.** The existing `mysocial.network` passkey, evaluated with the WebAuthn PRF extension and
- *   salt `SHA-256("mysocial/messaging-backup-prf/v1")`, yields 32 secret bytes (independent of the
- *   wallet-vault PRF). HKDF-SHA256 (salt `mysocial/messaging-backup/v1`) derives the AES-256-GCM
- *   backup key (`info = "key:" + wallet`) and a public key id (`info = "id:" + wallet`, 16 bytes).
+ * - **Key.** HKDF-SHA256 over the 32-byte account seed (from the recovery phrase), salt
+ *   `mysocial/messaging-backup/v2`, derives the AES-256-GCM backup key (`info = "key:" + wallet`)
+ *   and a public key id (`info = "id:" + wallet`, 16 bytes). Anyone who can unlock the phrase
+ *   (passkey vault or the phrase itself) can read the backup.
  * - **Segments.** Append-only ciphertexts on the relayer:
  *   `"MBK1" || nonce(12) || AES-256-GCM(key, flags(1) || history bundle, aad)`,
  *   `aad = "myso-backup-v1:" + wallet + ":" + keyId`. The bundle is the same row format as history
- *   sync, and every row is still DEK-sealed, so reading a backup needs the passkey **and** on-chain
+ *   sync, and every row is still DEK-sealed, so reading a backup needs the account seed **and** on-chain
  *   reader access (the MyData gate). The relayer learns only sizes, timing and the key id.
  * - **Incremental.** Each device uploads the rows it holds past a per-group cursor. Restore imports
  *   every segment and de-duplicates by (order, message id).
  *
- * This trades forward secrecy for recoverability (whoever holds the passkey can read back past
+ * This trades forward secrecy for recoverability (whoever holds the phrase can read back past
  * messages they could read before), which is why it is opt-in.
  */
 
 import { fromHex, toHex } from '@socialproof/myso/utils';
 
-export const BACKUP_PRF_LABEL = 'mysocial/messaging-backup-prf/v1';
-const HKDF_SALT = 'mysocial/messaging-backup/v1';
+const HKDF_SALT = 'mysocial/messaging-backup/v2';
 const MAGIC = new TextEncoder().encode('MBK1');
 /** Plaintext bytes per segment (bundles are cut below the relayer's segment limit). */
 export const BACKUP_SEGMENT_PLAINTEXT_BYTES = 512 * 1024;
 
 const utf8 = new TextEncoder();
-
-/** The PRF salt (`SHA-256(BACKUP_PRF_LABEL)`) to pass as `prf.eval.first`. */
-export async function backupPrfSalt(): Promise<Uint8Array> {
-	return new Uint8Array(await crypto.subtle.digest('SHA-256', utf8.encode(BACKUP_PRF_LABEL)));
-}
 
 /** A derived backup key. `keyHex` is secret (seal it at rest); `keyId` is not. */
 export interface MessageBackupKey {
@@ -44,11 +38,11 @@ export interface MessageBackupKey {
 	keyHex: string;
 }
 
-/** Derive the backup key and its id from the passkey PRF output, bound to `wallet`. */
-export async function deriveBackupKey(prf: Uint8Array, wallet: string): Promise<MessageBackupKey> {
-	if (prf.length !== 32) throw new Error('passkey PRF output must be 32 bytes');
+/** Derive the backup key and its id from the 32-byte account seed, bound to the account address. */
+export async function deriveBackupKey(seed: Uint8Array, wallet: string): Promise<MessageBackupKey> {
+	if (seed.length !== 32) throw new Error('account seed must be 32 bytes');
 	const w = wallet.trim().toLowerCase();
-	const ikm = await crypto.subtle.importKey('raw', prf as Uint8Array<ArrayBuffer>, 'HKDF', false, ['deriveBits']);
+	const ikm = await crypto.subtle.importKey('raw', seed as Uint8Array<ArrayBuffer>, 'HKDF', false, ['deriveBits']);
 	const derive = async (info: string, bytes: number) =>
 		new Uint8Array(
 			await crypto.subtle.deriveBits(
