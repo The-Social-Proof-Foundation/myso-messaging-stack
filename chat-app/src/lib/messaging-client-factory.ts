@@ -4,6 +4,7 @@ import {
   FileStorageHttpStorageAdapter,
   RelayerArchiveRecoveryTransport,
 } from '@socialproof/myso-messaging-stack';
+import { ensureKemKeyPublished, kemPublicKeyLookup, loadOrCreateKemKey } from './kem-key';
 import type { Signer } from '@socialproof/myso/cryptography';
 import { relayerAuthSigner } from './relayer-identity';
 import {
@@ -166,7 +167,11 @@ export async function createFreshMessagingClient(
       })
     : undefined;
 
-  return createMySoMessagingStackClientAsync(baseClient, {
+  const wallet = relayerAuthSigner(signer).toMySoAddress();
+  const kemKey = loadOrCreateKemKey(wallet);
+  let kemLookup: ((address: string) => Promise<Uint8Array | null>) | undefined;
+
+  const client = await createMySoMessagingStackClientAsync(baseClient, {
     mydata: {
       serverConfigs: parseMyDataServerConfigs(),
     },
@@ -177,6 +182,14 @@ export async function createFreshMessagingClient(
         signer: relayerAuthSigner(signer),
       },
       ...(mydataThreshold !== undefined && { mydataThreshold }),
+      hybridKem: {
+        ownAddress: wallet,
+        secretKey: kemKey.secretKey,
+        publicKey: (address) => {
+          if (!kemLookup) throw new Error('ML-KEM registry is not ready.');
+          return kemLookup(address);
+        },
+      },
     },
     relayer: {
       relayerUrl: RELAYER_URL,
@@ -200,4 +213,7 @@ export async function createFreshMessagingClient(
       rpcUrl: getMessagingRpcUrl(),
     },
   });
+  kemLookup = kemPublicKeyLookup(client.messaging.kemKeyRegistry());
+  await ensureKemKeyPublished(client, signer, kemKey);
+  return client;
 }

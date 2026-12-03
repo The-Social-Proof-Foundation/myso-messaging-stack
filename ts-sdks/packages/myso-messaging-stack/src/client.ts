@@ -49,6 +49,7 @@ import { HttpMlsRelayer } from './mls/relayer.js';
 import { MlsSession, createCertificateVerifier } from './mls/session.js';
 import { MlsGroupUnavailableError, type MlsUnavailableReason } from './mls/errors.js';
 import type { MlsStateStore, MlsWasmModule, UnwrappedRow } from './mls/types.js';
+import { ChainKemKeyRegistry } from './kem/registry.js';
 import { ChainMlsDeviceRegistry, type MlsRegistrySubmitter } from './mls/registry.js';
 import { HybridRelayerTransport } from './relayer/hybrid-transport.js';
 import type { RelayerTransport } from './relayer/transport.js';
@@ -315,6 +316,7 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 			resolveMemoryAccountId: async (owner) => {
 				return this.view.memoryAccountIdForOwner({ owner });
 			},
+			listReaders: async (groupId) => [...(await this.#onChainReaders(groupId))],
 		});
 		this.tx = new MySoMessagingStackTransactions({
 			call: this.call,
@@ -1359,6 +1361,20 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 		if (options.primary ?? !this.#mls) this.#mls = session;
 	}
 
+	#kemRegistry: ChainKemKeyRegistry | undefined;
+
+	/** The on-chain ML-KEM-768 public key registry (reads + publish transaction). */
+	kemKeyRegistry(): ChainKemKeyRegistry {
+		this.#kemRegistry ??= new ChainKemKeyRegistry({
+			client: this.#client,
+			originalPackageId: this.packageConfig.originalPackageId,
+			latestPackageId: this.packageConfig.latestPackageId,
+			registryId: this.derive.kemKeyRegistryId(),
+			versionId: this.packageConfig.versionId,
+		});
+		return this.#kemRegistry;
+	}
+
 	#mlsRegistry: ChainMlsDeviceRegistry | undefined;
 
 	/** The on-chain MLS device registry (reads + transaction builders). */
@@ -2174,7 +2190,11 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 		...callOptions
 	}: CreateAgentGroupCallOptions & { signer: Signer; transaction?: Transaction }) {
 		return this.#executeTransaction(
-			this.tx.createAgentAndShareGroup({ transaction, ...callOptions }),
+			this.tx.createAgentAndShareGroup({
+				transaction,
+				sender: signer.toMySoAddress(),
+				...callOptions,
+			}),
 			signer,
 			'create and share agent group',
 		);

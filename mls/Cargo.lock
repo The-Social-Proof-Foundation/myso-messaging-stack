@@ -1349,6 +1349,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "js-sys",
+ "libcrux-ml-kem",
  "openmls",
  "openmls_basic_credential",
  "openmls_rust_crypto",

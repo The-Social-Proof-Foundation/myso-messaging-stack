@@ -7,7 +7,19 @@ import { toHex } from '@socialproof/myso/utils';
 
 import type { CryptoPrimitives } from './crypto-primitives.js';
 import { getDefaultCryptoPrimitives } from './crypto-primitives.js';
+import {
+	addressBytes,
+	decodeHybridDekBlob,
+	decapsulateShare,
+	deriveHybridDek,
+	encapsulationFor,
+	encodeHybridDekBlob,
+	isHybridDekBlob,
+	type KemMember,
+} from './hybrid-dek.js';
 import { DefaultMyDataPolicy, type MyDataPolicy } from './mydata-policy.js';
+
+export type { KemMember };
 
 /** AES-256 key length in bytes. */
 export const DEK_LENGTH = 32;
@@ -61,32 +73,72 @@ export class DEKManager {
 		groupId: string;
 		keyVersion?: bigint;
 		threshold?: number;
+		/** When set, the data key requires both MyData and ML-KEM-768. */
+		kemMembers?: KemMember[];
+		shareA?: Uint8Array;
+		shareB?: Uint8Array;
 	}): Promise<GeneratedDEK> {
 		const keyVersion = options.keyVersion ?? 0n;
 		const identityBytes = DefaultMyDataPolicy.encodeIdentity(options.groupId, keyVersion);
+		const members = options.kemMembers;
 
-		const dek = await this.#crypto.generateAesKey();
+		if (!members) {
+			const dek = await this.#crypto.generateAesKey();
+			const { encryptedObject } = await this.#mydataClient.encrypt({
+				threshold: options.threshold ?? this.#defaultThreshold,
+				packageId: this.#mydataPolicy.packageId,
+				id: toHex(identityBytes),
+				data: dek,
+			});
+			return { dek, encryptedDek: encryptedObject, identityBytes };
+		}
+		if (members.length === 0) {
+			throw new Error('Refusing a classical-only data key: publish an ML-KEM public key for every member.');
+		}
 
+		const shareA = options.shareA ?? this.#crypto.generateRandomBytes(32);
+		const shareB = options.shareB ?? this.#crypto.generateRandomBytes(32);
 		const { encryptedObject } = await this.#mydataClient.encrypt({
 			threshold: options.threshold ?? this.#defaultThreshold,
 			packageId: this.#mydataPolicy.packageId,
 			id: toHex(identityBytes),
-			data: dek,
+			data: shareA,
 		});
-
-		return { dek, encryptedDek: encryptedObject, identityBytes };
+		const dek = deriveHybridDek(shareA, shareB, addressBytes(options.groupId), keyVersion);
+		return {
+			dek,
+			encryptedDek: encodeHybridDekBlob(encryptedObject, members, shareB),
+			identityBytes,
+		};
 	}
 
-	/** Decrypt a DEK from its MyData-encrypted bytes. */
+	/** Decrypt a DEK from its MyData-encrypted bytes, or from a hybrid wrap. */
 	async decryptDEK(options: {
 		encryptedDek: Uint8Array;
 		sessionKey: SessionKey;
 		txBytes: Uint8Array;
+		groupId?: string;
+		keyVersion?: bigint;
+		kemSecretKey?: Uint8Array;
+		kemAddress?: Uint8Array;
 	}): Promise<Uint8Array> {
-		return this.#mydataClient.decrypt({
-			data: options.encryptedDek,
+		if (!isHybridDekBlob(options.encryptedDek)) {
+			return this.#mydataClient.decrypt({
+				data: options.encryptedDek,
+				sessionKey: options.sessionKey,
+				txBytes: options.txBytes,
+			});
+		}
+		if (!options.groupId || options.keyVersion == null || !options.kemSecretKey || !options.kemAddress) {
+			throw new Error('Hybrid DEK decrypt needs the member ML-KEM secret.');
+		}
+		const parts = decodeHybridDekBlob(options.encryptedDek);
+		const shareA = await this.#mydataClient.decrypt({
+			data: parts.mydata,
 			sessionKey: options.sessionKey,
 			txBytes: options.txBytes,
 		});
+		const shareB = decapsulateShare(options.kemSecretKey, encapsulationFor(parts, options.kemAddress));
+		return deriveHybridDek(shareA, shareB, addressBytes(options.groupId), options.keyVersion);
 	}
 }

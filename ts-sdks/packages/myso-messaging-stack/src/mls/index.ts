@@ -17,6 +17,7 @@ export { MlsGroupUnavailableError, MlsMembersUnverifiedError } from './errors.js
 export type { MlsUnavailableReason } from './errors.js';
 export {
 	BACKUP_SEGMENT_PLAINTEXT_BYTES,
+	backupPrfSalt,
 	deriveBackupKey,
 	openBackupSegment,
 	sealBackupSegment,

@@ -356,12 +356,24 @@ export function AdminPanel({
 
     setAdding(true);
     try {
+      const grantsReader = selectedPerms.includes(client.messaging.bcs.MessagingReader.name);
+      if (grantsReader) {
+        const published = await client.messaging.kemKeyRegistry().publicKey(address);
+        if (!published) {
+          setAddError('This person has not published a messaging key yet. They need to sign in first.');
+          return;
+        }
+      }
       const tx = client.groups.tx.grantPermissions({
         groupId,
         member: address,
         permissionTypes: selectedPerms,
       });
       await signAndExecuteTransactionAndWait(client, signer, tx);
+      if (grantsReader) {
+        const rotate = client.messaging.tx.rotateEncryptionKey({ uuid: groupUuid });
+        await signAndExecuteTransactionAndWait(client, signer, rotate);
+      }
       setNewAddress('');
       // Reset to the full default set so the next add starts from all permissions.
       setSelectedPerms(messagingPermTypes.map((p) => p.value));

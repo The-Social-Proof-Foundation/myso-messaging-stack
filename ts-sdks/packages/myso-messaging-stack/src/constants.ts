@@ -52,6 +52,12 @@ export const GROUP_HANDLE_REGISTRY_DERIVATION_KEY = 'group_handle_registry';
 export const MLS_DEVICE_REGISTRY_DERIVATION_KEY = 'mls_device_registry';
 
 /**
+ * Derivation key for `KemKeyRegistry` (myso-core `messaging::kem_key`) from
+ * `MessagingNamespace`. Must match Move `KEM_KEY_REGISTRY_DERIVATION_KEY`.
+ */
+export const KEM_KEY_REGISTRY_DERIVATION_KEY = 'kem_key_registry';
+
+/**
  * Derivation key for `PaidMessagingRegistry` from `MessagingNamespace`.
  * Must match Move `PAID_MESSAGING_REGISTRY_DERIVATION_KEY` (`b"paid_messaging_registry"`).
  */

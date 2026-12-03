@@ -23,7 +23,13 @@
  * messages they could read before), which is why it is opt-in.
  */
 
+import { sha256 } from '@noble/hashes/sha2.js';
 import { fromHex, toHex } from '@socialproof/myso/utils';
+
+/** Passkey PRF salt for message backup. SHA-256("mysocial/messaging-backup-prf/v1"). */
+export function backupPrfSalt(): Uint8Array {
+	return sha256(new TextEncoder().encode('mysocial/messaging-backup-prf/v1'));
+}
 
 const HKDF_SALT = 'mysocial/messaging-backup/v2';
 const MAGIC = new TextEncoder().encode('MBK1');

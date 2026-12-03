@@ -49,6 +49,8 @@ export interface MySoMessagingStackCallOptions {
 	groupsCall: MySoGroupsCall;
 	/** Resolves a principal MemoryAccount id for human group creation, or null when absent. */
 	resolveMemoryAccountId: (owner: string) => Promise<string | null>;
+	/** Wallets that hold MessagingReader. Used when sealing a rotated data key. */
+	listReaders?: (groupId: string) => Promise<readonly string[]>;
 }
 
 /**
@@ -76,6 +78,7 @@ export class MySoMessagingStackCall {
 	#messageLogTypeName: string;
 	#groupsCall: MySoGroupsCall;
 	#resolveMemoryAccountId: (owner: string) => Promise<string | null>;
+	#listReaders: ((groupId: string) => Promise<readonly string[]>) | undefined;
 
 	constructor(options: MySoMessagingStackCallOptions) {
 		this.#packageConfig = options.packageConfig;
@@ -86,6 +89,20 @@ export class MySoMessagingStackCall {
 		this.#messageLogTypeName = options.messageLogTypeName;
 		this.#groupsCall = options.groupsCall;
 		this.#resolveMemoryAccountId = options.resolveMemoryAccountId;
+		this.#listReaders = options.listReaders;
+	}
+
+	#createReaders(sender: string | undefined, initialMembers: readonly string[] | undefined): string[] {
+		const readers: string[] = [];
+		if (sender) readers.push(sender);
+		if (initialMembers) readers.push(...initialMembers);
+		return readers;
+	}
+
+	async #rotationReaders(groupId: string, exclude: readonly string[] = []): Promise<string[]> {
+		const listed = this.#listReaders ? await this.#listReaders(groupId) : [];
+		const drop = new Set(exclude.map((address) => address.toLowerCase()));
+		return listed.filter((address) => !drop.has(address.toLowerCase()));
 	}
 
 	async #resolveCreatorMemoryAccountId(
@@ -111,7 +128,10 @@ export class MySoMessagingStackCall {
 	 */
 	createGroup(options: CreateGroupCallOptions & { sender: string }) {
 		return async (tx: Transaction) => {
-			const { uuid, encryptedDek } = await this.#encryption.generateGroupDEK(options?.uuid);
+			const { uuid, encryptedDek } = await this.#encryption.generateGroupDEK(
+				options?.uuid,
+				this.#createReaders(options.sender, options?.initialMembers),
+			);
 			const initialMembers = this.#buildAddressVecSet(tx, options?.initialMembers ?? []);
 			const groupManagerId = this.#derive.groupManagerId();
 			const creatorMemoryAccount = await this.#resolveCreatorMemoryAccountId(
@@ -175,7 +195,10 @@ export class MySoMessagingStackCall {
 	 */
 	createAndShareGroup(options: CreateGroupCallOptions & { sender: string }) {
 		return async (tx: Transaction) => {
-			const { uuid, encryptedDek } = await this.#encryption.generateGroupDEK(options?.uuid);
+			const { uuid, encryptedDek } = await this.#encryption.generateGroupDEK(
+				options?.uuid,
+				this.#createReaders(options.sender, options?.initialMembers),
+			);
 			const groupManagerId = this.#derive.groupManagerId();
 			// The plaintext DEK was cached by generateGroupDEK, so this seals locally.
 			const name = options.encryptName
@@ -254,7 +277,7 @@ export class MySoMessagingStackCall {
 	 * tuple result; compose with `shareGroup` after any same-transaction uses
 	 * (e.g. `sendAgentPaidMessageDigest` borrowing the created values).
 	 */
-	createAgentGroup(options: CreateAgentGroupCallOptions) {
+	createAgentGroup(options: CreateAgentGroupCallOptions & { sender?: string }) {
 		return async (tx: Transaction) => {
 			const args = await this.#agentGroupArgs(tx, options);
 			if (options.e2ee) {
@@ -270,8 +293,14 @@ export class MySoMessagingStackCall {
 	}
 
 	/** Arguments shared by the agent group create calls (DEK generated here). */
-	async #agentGroupArgs(tx: Transaction, options: CreateAgentGroupCallOptions): Promise<messaging.CreateAgentGroupArguments> {
-		const { uuid, encryptedDek } = await this.#encryption.generateGroupDEK(options?.uuid);
+	async #agentGroupArgs(
+		tx: Transaction,
+		options: CreateAgentGroupCallOptions & { sender?: string },
+	): Promise<messaging.CreateAgentGroupArguments> {
+		const { uuid, encryptedDek } = await this.#encryption.generateGroupDEK(
+			options?.uuid,
+			this.#createReaders(options.sender, options?.initialMembers),
+		);
 		return {
 			version: this.#packageConfig.versionId,
 			namespace: this.#packageConfig.namespaceId,
@@ -297,7 +326,7 @@ export class MySoMessagingStackCall {
 	 * With `e2ee`, the flag is written during creation and the group is shared afterwards in
 	 * the same transaction.
 	 */
-	createAgentAndShareGroup(options: CreateAgentGroupCallOptions) {
+	createAgentAndShareGroup(options: CreateAgentGroupCallOptions & { sender?: string }) {
 		return async (tx: Transaction) => {
 			if (options.e2ee) {
 				const args = await this.#agentGroupArgs(tx, options);
@@ -310,7 +339,10 @@ export class MySoMessagingStackCall {
 				this.shareGroup({ group: group!, encryptionHistory: encryptionHistory!, messageLog: messageLog! })(tx);
 				return;
 			}
-			const { uuid, encryptedDek } = await this.#encryption.generateGroupDEK(options?.uuid);
+			const { uuid, encryptedDek } = await this.#encryption.generateGroupDEK(
+				options?.uuid,
+				this.#createReaders(options.sender, options?.initialMembers),
+			);
 			return tx.add(
 				messaging.createAgentAndShareGroup({
 					package: this.#packageConfig.latestPackageId,
@@ -387,8 +419,12 @@ export class MySoMessagingStackCall {
 	 */
 	rotateEncryptionKey(options: RotateEncryptionKeyCallOptions) {
 		return async (tx: Transaction) => {
+			const groupRef = this.#derive.resolveGroupRef(options);
 			const { encryptedDek, groupId, encryptionHistoryId } =
-				await this.#encryption.generateRotationDEK(options);
+				await this.#encryption.generateRotationDEK({
+					...options,
+					readerAddresses: await this.#rotationReaders(groupRef.groupId),
+				});
 
 			return tx.add(
 				messaging.rotateEncryptionKey({
@@ -424,6 +460,7 @@ export class MySoMessagingStackCall {
 			const { encryptedDek } = await this.#encryption.generateRotationDEK({
 				groupId,
 				encryptionHistoryId,
+				readerAddresses: await this.#rotationReaders(groupId, options.members),
 			});
 
 			tx.add(

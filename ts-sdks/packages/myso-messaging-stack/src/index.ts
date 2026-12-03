@@ -16,11 +16,23 @@ export { MySoMessagingStackDerive } from './derive.js';
 export { MySoMessagingStackBCS } from './bcs.js';
 export { MySoMessagingStackClientError, EncryptionAccessDeniedError } from './error.js';
 export {
+	generateKemKeypair,
+	deriveHybridDek,
+	encodeHybridDekBlob,
+	decodeHybridDekBlob,
+	collectKemMembers,
+	MLKEM768_PUBLIC_KEY_LENGTH,
+	MLKEM768_SECRET_KEY_LENGTH,
+} from './encryption/hybrid-dek.js';
+export { ChainKemKeyRegistry } from './kem/registry.js';
+export type { ChainKemKeyRegistryOptions, KemKeyRecord } from './kem/registry.js';
+export {
 	messagingPermissionTypes,
 	defaultMemberPermissionTypes,
 	metadataKeyType,
 	METADATA_SCHEMA_VERSION,
 	GROUP_HANDLE_REGISTRY_DERIVATION_KEY,
+	KEM_KEY_REGISTRY_DERIVATION_KEY,
 	GROUP_LEAVER_DERIVATION_KEY,
 	GROUP_MANAGER_DERIVATION_KEY,
 	PAID_MESSAGING_REGISTRY_DERIVATION_KEY,

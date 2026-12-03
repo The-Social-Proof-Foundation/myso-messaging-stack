@@ -71,6 +71,30 @@ pub fn mls_verify_certificate_v2(json: String) -> bool {
     serde_json::from_str::<crate::DeviceCertificate>(&json).is_ok_and(|c| c.verify_authority_signature())
 }
 
+/// ML-KEM-768 key pair for a hybrid messaging data key. The secret stays on the device.
+#[derive(uniffi::Record)]
+pub struct Kem768KeyPair {
+    pub secret_key: Vec<u8>,
+    pub public_key: Vec<u8>,
+}
+
+#[uniffi::export]
+pub fn kem768_generate() -> R<Kem768KeyPair> {
+    let (secret_key, public_key) = crate::kem::generate().map_err(|message| FfiMlsError::Failed { message })?;
+    Ok(Kem768KeyPair { secret_key, public_key })
+}
+
+/// `share` is 32 bytes. The result is the masked share followed by the ML-KEM ciphertext.
+#[uniffi::export]
+pub fn kem768_encapsulate(public_key: Vec<u8>, share: Vec<u8>) -> R<Vec<u8>> {
+    crate::kem::encapsulate(&public_key, &share).map_err(|message| FfiMlsError::Failed { message })
+}
+
+#[uniffi::export]
+pub fn kem768_decapsulate(secret_key: Vec<u8>, boxed: Vec<u8>) -> R<Vec<u8>> {
+    crate::kem::decapsulate(&secret_key, &boxed).map_err(|message| FfiMlsError::Failed { message })
+}
+
 #[derive(uniffi::Object)]
 pub struct MlsDevice(Device);
 

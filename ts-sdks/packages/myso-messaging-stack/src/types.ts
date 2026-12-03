@@ -120,6 +120,16 @@ export interface MySoMessagingStackEncryptionOptions<TApproveContext = void> {
 	 * when `void` (default), no extra context is required.
 	 */
 	mydataPolicy?: MyDataPolicy<TApproveContext>;
+	/**
+	 * When set, new data keys are hybrid: MyData seals one share and ML-KEM-768
+	 * seals the other. `publicKey` is the on-chain key for a reader address.
+	 * Create and rotate pass the reader set; a missing key fails the operation.
+	 */
+	hybridKem?: {
+		ownAddress: string;
+		secretKey: Uint8Array;
+		publicKey: (address: string) => Promise<Uint8Array | null>;
+	};
 }
 
 export interface MySoMessagingStackClientOptions<

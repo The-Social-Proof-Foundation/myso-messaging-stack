@@ -16,7 +16,8 @@ import type { GroupRef, MySoMessagingStackEncryptionOptions } from '../types.js'
 import type { MySoMessagingStackView } from '../view.js';
 import type { CryptoPrimitives } from './crypto-primitives.js';
 import { getDefaultCryptoPrimitives } from './crypto-primitives.js';
-import { DEKManager, NONCE_LENGTH, type GeneratedDEK } from './dek-manager.js';
+import { DEKManager, NONCE_LENGTH, type GeneratedDEK, type KemMember } from './dek-manager.js';
+import { addressBytes, collectKemMembers, decodeHybridDekBlob, isHybridDekBlob } from './hybrid-dek.js';
 import { DefaultMyDataPolicy, type MyDataPolicy } from './mydata-policy.js';
 import { SessionKeyManager } from './session-key-manager.js';
 import { TtlMap } from './ttl-map.js';
@@ -184,6 +185,7 @@ export class EnvelopeEncryption<TApproveContext = void> {
 	readonly #derive: MySoMessagingStackDerive;
 	readonly #dekCache: ClientCache;
 	readonly #sessionKeyManager: SessionKeyManager;
+	readonly #hybridKem: MySoMessagingStackEncryptionOptions<TApproveContext>['hybridKem'];
 
 	constructor(config: EnvelopeEncryptionConfig<TApproveContext>) {
 		this.#mysoClient = config.mysoClient;
@@ -210,6 +212,7 @@ export class EnvelopeEncryption<TApproveContext = void> {
 			cryptoPrimitives: config.encryption.cryptoPrimitives,
 			defaultThreshold: config.encryption.mydataThreshold,
 		});
+		this.#hybridKem = config.encryption.hybridKem;
 	}
 
 	// === High-Level API ===
@@ -220,13 +223,19 @@ export class EnvelopeEncryption<TApproveContext = void> {
 	 *
 	 * Used by `createGroup` / `createAndShareGroup`.
 	 */
-	async generateGroupDEK(providedUuid?: string): Promise<{
+	async generateGroupDEK(
+		providedUuid?: string,
+		readerAddresses?: readonly string[],
+	): Promise<{
 		uuid: string;
 		encryptedDek: Uint8Array;
 	}> {
 		const uuid = providedUuid ?? this.#crypto.generateUUID();
 		const groupId = this.#derive.groupId({ uuid });
-		const { encryptedDek } = await this.#generateDEK({ groupId });
+		const { encryptedDek } = await this.#generateDEK({
+			groupId,
+			kemMembers: await this.#readerKeys(readerAddresses),
+		});
 		return { uuid, encryptedDek };
 	}
 
@@ -240,7 +249,7 @@ export class EnvelopeEncryption<TApproveContext = void> {
 	 * (which derives both IDs internally).
 	 */
 	async generateRotationDEK(
-		options: GroupRef,
+		options: GroupRef & { readerAddresses?: readonly string[] },
 	): Promise<GeneratedDEK & { groupId: string; encryptionHistoryId: string }> {
 		const { groupId, encryptionHistoryId } = this.#derive.resolveGroupRef(options);
 
@@ -248,6 +257,7 @@ export class EnvelopeEncryption<TApproveContext = void> {
 		const result = await this.#generateDEK({
 			groupId,
 			keyVersion: currentVersion + 1n,
+			kemMembers: await this.#readerKeys(options.readerAddresses),
 		});
 		return { ...result, groupId, encryptionHistoryId };
 	}
@@ -331,10 +341,19 @@ export class EnvelopeEncryption<TApproveContext = void> {
 	/**
 	 * Generate a new DEK and MyData-encrypt it. Warms the DEK cache.
 	 */
+	async #readerKeys(addresses: readonly string[] | undefined): Promise<KemMember[] | undefined> {
+		if (!this.#hybridKem) return undefined;
+		const skip = new Set(
+			[...this.#derive.systemObjectAddresses()].map((address) => address.toLowerCase()),
+		);
+		return collectKemMembers(addresses ?? [], this.#hybridKem.publicKey, skip);
+	}
+
 	async #generateDEK(options: {
 		groupId: string;
 		keyVersion?: bigint;
 		threshold?: number;
+		kemMembers?: KemMember[];
 	}): Promise<GeneratedDEK> {
 		const result = await this.#dekManager.generateDEK(options);
 
@@ -386,6 +405,10 @@ export class EnvelopeEncryption<TApproveContext = void> {
 						encryptedDek,
 						sessionKey: options.sessionKey,
 						txBytes,
+						groupId: options.groupId,
+						keyVersion: options.keyVersion,
+						kemSecretKey: this.#hybridKem?.secretKey,
+						kemAddress: this.#hybridKem ? addressBytes(this.#hybridKem.ownAddress) : undefined,
 					});
 				},
 			);
@@ -410,7 +433,10 @@ export class EnvelopeEncryption<TApproveContext = void> {
 		mydataApproveContext: TApproveContext;
 		senderAddress: string;
 	}): Promise<Uint8Array> {
-		const encryptedObject = EncryptedObject.parse(options.encryptedDek);
+		const mydataBytes = isHybridDekBlob(options.encryptedDek)
+			? decodeHybridDekBlob(options.encryptedDek).mydata
+			: options.encryptedDek;
+		const encryptedObject = EncryptedObject.parse(mydataBytes);
 		const identityBytes = fromHex(encryptedObject.id);
 
 		// Build the variadic context args for the thunk.

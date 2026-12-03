@@ -71,9 +71,10 @@ export class MySoMessagingStackTransactions {
 	 */
 	createAgentAndShareGroup({
 		transaction = new Transaction(),
+		sender,
 		...options
-	}: CreateAgentGroupCallOptions & { transaction?: Transaction }): Transaction {
-		transaction.add(this.#call.createAgentAndShareGroup(options));
+	}: CreateAgentGroupCallOptions & { transaction?: Transaction; sender?: string }): Transaction {
+		transaction.add(this.#call.createAgentAndShareGroup({ ...options, sender }));
 		return transaction;
 	}
 

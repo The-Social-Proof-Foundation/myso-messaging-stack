@@ -408,6 +408,7 @@ export class PaidMessagingClient {
 			this.#messaging.call.createAgentGroup({
 				name,
 				uuid,
+				sender: options.signer.toMySoAddress(),
 				initialMembers: [options.recipient],
 				platformId: options.platformId,
 				creatorMemoryAccountId: options.memoryAccountId,

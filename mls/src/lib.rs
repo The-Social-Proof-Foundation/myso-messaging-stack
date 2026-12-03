@@ -12,6 +12,8 @@ pub mod history;
 pub mod wasm;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ffi;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod kem;
 
 #[cfg(not(target_arch = "wasm32"))]
 uniffi::setup_scaffolding!();
@@ -22,8 +24,10 @@ use openmls::prelude::{tls_codec::*, *};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 
-/// X25519 + AES-128-GCM + SHA-256 + Ed25519: available in CryptoKit, WebCrypto-free in WASM.
-pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+/// Hybrid X25519 + ML-KEM-768, with the same AES-128-GCM, SHA-256, and Ed25519
+/// signature as the previous suite. A welcome or group info that names any
+/// other suite is refused.
+pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MlsError {
@@ -278,6 +282,12 @@ impl Device {
         let MlsMessageBodyIn::GroupInfo(info) = message.extract() else {
             return Err(MlsError::UnexpectedMessage);
         };
+        if info.ciphersuite() != CIPHERSUITE {
+            return Err(MlsError::Protocol(format!(
+                "refusing ciphersuite {:?}",
+                info.ciphersuite()
+            )));
+        }
         let join = Self::join_config();
         let (mut inner, bundle) = MlsGroup::external_commit_builder()
             .with_config(join)
@@ -324,6 +334,12 @@ impl Device {
         let MlsMessageBodyIn::Welcome(welcome) = message.extract() else {
             return Err(MlsError::UnexpectedMessage);
         };
+        if welcome.ciphersuite() != CIPHERSUITE {
+            return Err(MlsError::Protocol(format!(
+                "refusing ciphersuite {:?}",
+                welcome.ciphersuite()
+            )));
+        }
         let join = Self::join_config();
         let staged = StagedWelcome::new_from_welcome(&self.provider, &join, welcome, None)
             .map_err(proto)?;

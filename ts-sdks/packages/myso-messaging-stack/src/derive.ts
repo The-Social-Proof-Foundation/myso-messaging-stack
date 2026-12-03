@@ -7,6 +7,7 @@ import { deriveObjectID } from '@socialproof/myso/utils';
 
 import {
 	GROUP_HANDLE_REGISTRY_DERIVATION_KEY,
+	KEM_KEY_REGISTRY_DERIVATION_KEY,
 	MLS_DEVICE_REGISTRY_DERIVATION_KEY,
 	GROUP_LEAVER_DERIVATION_KEY,
 	GROUP_MANAGER_DERIVATION_KEY,
@@ -144,6 +145,16 @@ export class MySoMessagingStackDerive {
 	 */
 	mlsDeviceRegistryId(): string {
 		const key = bcs.string().serialize(MLS_DEVICE_REGISTRY_DERIVATION_KEY).toBytes();
+		return deriveObjectID(this.#packageConfig.namespaceId, '0x1::string::String', key);
+	}
+
+	/**
+	 * Derive the `KemKeyRegistry` singleton object ID (wallet ML-KEM-768 public keys).
+	 *
+	 * Matches `kem_key::new` derivation from `MessagingNamespace`.
+	 */
+	kemKeyRegistryId(): string {
+		const key = bcs.string().serialize(KEM_KEY_REGISTRY_DERIVATION_KEY).toBytes();
 		return deriveObjectID(this.#packageConfig.namespaceId, '0x1::string::String', key);
 	}
 
