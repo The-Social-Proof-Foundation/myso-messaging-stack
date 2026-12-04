@@ -1,7 +1,8 @@
 /**
  * Gas pool client (mysocial-frontend parity).
- * Dev: Vite proxies /api/gas-pool/* → VITE_MYSO_GAS_POOL_URL /v1/*
- * Prod: absolute VITE_MYSO_GAS_POOL_URL + /v1/*
+ * The browser always calls same-origin /api/gas-pool/*. The gas pool needs a secret bearer token
+ * and sends no CORS headers, so a server-side proxy forwards these calls and adds the token:
+ * the Vite dev server (vite.config.ts) locally, Caddy (Caddyfile) in production.
  */
 
 import type { ClientWithCoreApi } from '@socialproof/myso/client';
@@ -41,35 +42,10 @@ export interface ExecuteTransactionResponse {
   error?: null | string;
 }
 
-function normalizeGasPoolBase(url: string): string {
-  let base = url.trim();
-  if (!base.startsWith('http://') && !base.startsWith('https://')) {
-    base = `https://${base}`;
-  }
-  return base.replace(/\/$/, '');
-}
-
-function gasPoolEndpoints(): { reserve: string; execute: string } {
-  if (import.meta.env.DEV) {
-    return {
-      reserve: '/api/gas-pool/reserve',
-      execute: '/api/gas-pool/execute',
-    };
-  }
-
-  const raw = import.meta.env.VITE_MYSO_GAS_POOL_URL as string | undefined;
-  if (!raw?.trim()) {
-    throw new Error(
-      'VITE_MYSO_GAS_POOL_URL is not configured. Sponsored gas requires a gas pool URL on testnet/mainnet.',
-    );
-  }
-  const base = normalizeGasPoolBase(raw);
-  const hasV1 = base.includes('/v1/') || base.endsWith('/v1');
-  return {
-    reserve: hasV1 ? `${base}/reserve_gas` : `${base}/v1/reserve_gas`,
-    execute: hasV1 ? `${base}/execute_tx` : `${base}/v1/execute_tx`,
-  };
-}
+const GAS_POOL_ENDPOINTS = {
+  reserve: '/api/gas-pool/reserve',
+  execute: '/api/gas-pool/execute',
+} as const;
 
 /**
  * Sum MySo coin balances. On RPC failure returns false (prefer sponsored on public nets).
@@ -113,7 +89,7 @@ export async function reserveGas(
   gasBudget: number = 10_000_000,
   reserveDurationSecs: number = 420,
 ): Promise<GasReservationResponse> {
-  const { reserve } = gasPoolEndpoints();
+  const { reserve } = GAS_POOL_ENDPOINTS;
   const response = await fetch(reserve, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -146,7 +122,7 @@ export async function executeSponsoredTransaction(
   txBytes: string,
   userSig: string,
 ): Promise<ExecuteTransactionResponse> {
-  const { execute } = gasPoolEndpoints();
+  const { execute } = GAS_POOL_ENDPOINTS;
   const response = await fetch(execute, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

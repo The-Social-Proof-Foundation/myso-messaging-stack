@@ -1,0 +1,56 @@
+# Replaces Railpack's default static-site Caddyfile so the gas pool can be proxied.
+# Runtime variables (Railway service variables, read when Caddy starts):
+#   GAS_POOL_TOKEN     bearer token for the gas pool (required for sponsored gas)
+#   GAS_POOL_UPSTREAM  gas pool origin, default https://gas-pool.testnet.mysocial.network
+{
+	admin off
+	persist_config off
+	auto_https off
+	log {
+		format json
+	}
+	servers {
+		# trust railway's proxy
+		trusted_proxies static private_ranges 100.0.0.0/8
+	}
+}
+
+:{$PORT:80} {
+	log {
+		format json
+	}
+	respond /health 200
+
+	header {
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+
+	encode gzip zstd
+
+	# Same routes as the Vite dev proxy: the browser can't call the gas pool directly
+	# (it requires a secret token and sends no CORS headers).
+	handle /api/gas-pool/reserve {
+		rewrite * /v1/reserve_gas
+		reverse_proxy {$GAS_POOL_UPSTREAM:https://gas-pool.testnet.mysocial.network} {
+			header_up Host {upstream_hostport}
+			header_up Authorization "Bearer {$GAS_POOL_TOKEN}"
+		}
+	}
+	handle /api/gas-pool/execute {
+		rewrite * /v1/execute_tx
+		reverse_proxy {$GAS_POOL_UPSTREAM:https://gas-pool.testnet.mysocial.network} {
+			header_up Host {upstream_hostport}
+			header_up Authorization "Bearer {$GAS_POOL_TOKEN}"
+		}
+	}
+
+	# Vite SPA: unknown paths fall back to index.html for client-side routes.
+	handle {
+		root * /app/dist
+		try_files {path} {path}.html {path}/index.html /index.html
+		file_server {
+			hide .git .env*
+		}
+	}
+}
