@@ -1,11 +1,19 @@
 /**
  * localStorage-backed store for group data.
  *
- * Groups are persisted so the sidebar can render instantly on page load
- * without waiting for GraphQL event discovery to complete.
+ * Groups are persisted so the sidebar can render instantly on page load,
+ * before the relayer's membership index answers (see useGroupDiscovery).
  */
 
-const STORAGE_KEY = 'chat-app-groups';
+// Scoped per network: a localnet or earlier-testnet group ID doesn't exist on another chain.
+const STORAGE_KEY = `chat-app-groups:${import.meta.env.VITE_MYSO_NETWORK || 'testnet'}`;
+// Unscoped key from earlier builds; its groups may belong to any chain.
+const LEGACY_STORAGE_KEY = 'chat-app-groups';
+try {
+  localStorage.removeItem(LEGACY_STORAGE_KEY);
+} catch {
+  // ignore (e.g. private mode / disabled storage)
+}
 const SELECTED_GROUP_KEY = 'chat-app-selected-group';
 const SELECTED_ORGANIZATION_KEY = 'chat-app-selected-organization';
 

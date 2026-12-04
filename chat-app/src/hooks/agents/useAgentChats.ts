@@ -98,7 +98,7 @@ export interface AgentChatIndex {
 /**
  * Every agent chat the wallet can see, merged from independent sources:
  *
- *  1. **chain** — groups the wallet is a member of (discovered from `MemberAdded` events)
+ *  1. **chain** — groups the wallet is a member of (the relayer's membership index, built from `MemberAdded` events)
  *     whose on-chain metadata says `agent_chat=true`. Self-healing and device-independent.
  *  2. **relayer** — `GET /v1/agent-conversations`. Carries `organizationId`/`groupName`
  *     hints, but its table is insert-only with no backfill, so it is never the only source.

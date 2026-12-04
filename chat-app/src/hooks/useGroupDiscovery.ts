@@ -1,18 +1,13 @@
 /**
- * Hook for discovering the connected user's groups via MySo GraphQL event queries.
+ * Hook for the connected user's groups.
  *
- * Queries MemberAdded<Messaging> and MemberRemoved<Messaging> events, then
- * client-side filters by the connected address to compute net group membership.
- *
- * Results are cached in localStorage for instant sidebar render on next load;
- * GraphQL queries refresh in the background.
+ * The source of truth is the relayer's membership index (`GET /v1/member-conversations`),
+ * which the relayer keeps from on-chain membership events and scopes to the authenticated
+ * caller. Results are cached in localStorage for an instant sidebar on the next load, and
+ * each discovery prunes cached groups the index no longer lists.
  */
 import { useState, useEffect, useCallback, useRef } from 'react';
-import type { MySoGraphQLClient } from '@socialproof/myso/graphql';
-import {
-  useGraphQLClient,
-  useMessagingClient,
-} from '../contexts/MessagingClientContext';
+import { useMessagingClient } from '../contexts/MessagingClientContext';
 import { useMySocialAuth } from '../contexts/MySocialAuthContext';
 import {
   getStoredGroups,
@@ -20,94 +15,41 @@ import {
   type StoredGroup,
   removeStoredGroup,
 } from '../lib/group-store';
+import { relayerAuthSigner } from '../lib/relayer-identity';
 
-// ---------------------------------------------------------------------------
-// GraphQL query for paginated event discovery
-// ---------------------------------------------------------------------------
+/** The relayer accepts up to 500 per page. */
+const MEMBERSHIP_PAGE_SIZE = 200;
+/**
+ * A group created moments ago may not be in the index yet (the relayer indexes it from a
+ * checkpoint), so recently cached groups survive a prune.
+ */
+const NEW_GROUP_GRACE_MS = 10 * 60_000;
 
-const DISCOVER_GROUPS_QUERY = `
-  query DiscoverGroups($eventType: String!, $cursor: String) {
-    events(filter: { type: $eventType }, first: 50, after: $cursor) {
-      pageInfo {
-        hasNextPage
-        endCursor
-      }
-      nodes {
-        contents {
-          json
-        }
-      }
-    }
-  }
-`;
+type MessagingClient = NonNullable<ReturnType<typeof useMessagingClient>>;
+type RelayerSigner = Parameters<
+  MessagingClient['messaging']['transport']['listMemberConversations']
+>[0]['signer'];
 
-// ---------------------------------------------------------------------------
-// Response types matching the GraphQL query shape
-// ---------------------------------------------------------------------------
-
-interface EventsQueryResult {
-  events: {
-    pageInfo: {
-      hasNextPage: boolean;
-      endCursor: string | null;
-    };
-    nodes: Array<{
-      contents: {
-        json: {
-          group_id: string;
-          member: string;
-        };
-      } | null;
-    }>;
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Helper: paginate through all events of a given type
-// ---------------------------------------------------------------------------
-
-async function queryAllEventGroupIds(
-  graphqlClient: MySoGraphQLClient,
-  eventType: string,
-  memberAddresses: ReadonlySet<string>,
+/** Every group the signer's account belongs to, following the relayer's group-ID cursor. */
+async function listMembershipGroupIds(
+  client: MessagingClient,
+  signer: RelayerSigner,
+  signal: AbortSignal,
 ): Promise<string[]> {
   const groupIds: string[] = [];
-  let cursor: string | null = null;
-
-  // eslint-disable-next-line no-constant-condition
-  while (true) {
-    const result = await graphqlClient.query({
-      // Cast the string query as any — MySoGraphQLClient accepts GraphQLDocument
-      // which gql.tada produces, but a raw string also works at runtime.
-      query: DISCOVER_GROUPS_QUERY as unknown as Parameters<typeof graphqlClient.query>[0]['query'],
-      variables: { eventType, cursor },
+  let afterGroupId: string | undefined;
+  while (!signal.aborted) {
+    const page = await client.messaging.transport.listMemberConversations({
+      signer,
+      limit: MEMBERSHIP_PAGE_SIZE,
+      afterGroupId,
     });
-
-    const data = result.data as EventsQueryResult | undefined;
-    const events = data?.events;
-    if (!events) break;
-
-    for (const node of events.nodes) {
-      const json = node.contents?.json;
-      if (!json) continue;
-
-      // Client-side filter: only keep events targeting our address
-      if (memberAddresses.has(json.member.toLowerCase())) {
-        groupIds.push(json.group_id);
-      }
-    }
-
-    if (!events.pageInfo.hasNextPage || !events.pageInfo.endCursor) break;
-    cursor = events.pageInfo.endCursor;
+    groupIds.push(...page);
+    if (page.length < MEMBERSHIP_PAGE_SIZE) break;
+    afterGroupId = page[page.length - 1];
   }
-
   return groupIds;
 }
-
-// ---------------------------------------------------------------------------
-// Hook
-// ---------------------------------------------------------------------------
-
 
 /** On-chain names may be `enc:v1:` (E2EE v2 groups); decrypt for display, never show ciphertext. */
 async function displayGroupName(
@@ -123,9 +65,9 @@ async function displayGroupName(
 }
 
 export interface UseGroupDiscoveryResult {
-  /** All groups the user belongs to (localStorage cache + GraphQL discovery). */
+  /** All groups the user belongs to (localStorage cache + relayer membership index). */
   groups: StoredGroup[];
-  /** Whether a background GraphQL discovery is in progress. */
+  /** Whether a background membership discovery is in progress. */
   loading: boolean;
   /** Manually re-read localStorage and trigger a fresh discovery. */
   refresh: () => void;
@@ -142,12 +84,8 @@ export interface UseGroupDiscoveryResult {
 export function useGroupDiscovery(
   address: string | undefined,
 ): UseGroupDiscoveryResult {
-  const graphqlClient = useGraphQLClient();
   const client = useMessagingClient();
   const { keypair } = useMySocialAuth();
-  // Chats are created and joined by the messaging signer, which can differ from
-  // the login address (zkLogin / derived signers), so discovery matches both.
-  const signerAddress = keypair?.toMySoAddress();
 
   // Start with cached groups from localStorage
   const [groups, setGroups] = useState<StoredGroup[]>(getStoredGroups);
@@ -194,86 +132,65 @@ export function useGroupDiscovery(
   }, []);
 
   useEffect(() => {
-    if (!address || !client) {
+    if (!address || !client || !keypair) {
       setGroups(getStoredGroups());
       return;
     }
 
     const controller = new AbortController();
+    const activeClient = client;
+    // Authenticates as the account groups list as the member (the zkLogin account for zkLogin users).
+    const signer = relayerAuthSigner(keypair);
 
     async function discover() {
       setLoading(true);
       try {
-        // Get event type strings from the SDK's BCS module.
-        // These include the resolved package IDs:
-        //   {pkgId}::permissioned_group::MemberAdded<{witnessPkgId}::messaging::Messaging>
-        const memberAddresses = new Set(
-          [address, signerAddress]
-            .filter((a): a is string => !!a)
-            .map((a) => a.toLowerCase()),
+        const memberGroupIds = await listMembershipGroupIds(
+          activeClient,
+          signer,
+          controller.signal,
         );
-        const memberAddedType = client!.groups.bcs.MemberAdded.name;
-        const memberRemovedType = client!.groups.bcs.MemberRemoved.name;
-    
-        // Paginate through all events of each type
-        const [addedGroupIds, removedGroupIds] = await Promise.all([
-          queryAllEventGroupIds(graphqlClient, memberAddedType, memberAddresses),
-          queryAllEventGroupIds(graphqlClient, memberRemovedType, memberAddresses),
-        ]);
-    
-        // Abort check
         if (controller.signal.aborted) return;
-    
-        // A member can be removed then added back again, so we check net count
-        const counts = removedGroupIds.reduce(
-          (acc, g) => acc.set(g, (acc.get(g) ?? 0) - 1),
-          addedGroupIds.reduce(
-            (acc, g) => acc.set(g, (acc.get(g) ?? 0) + 1),
-            new Map<string, number>()
-          )
-        );
-    
-        // Groups where added count > removed count = active
-        const activeGroupIds = [...counts.entries()]
-          .filter(([, count]) => count > 0)
-          .map(([groupId]) => groupId);
-    
-        // Merge discovered groups with localStorage
-        // (Keep existing names/UUIDs for groups we already know about)
+
+        const member = new Set(memberGroupIds.map((id) => id.toLowerCase()));
         const stored = getStoredGroups();
-        const storedByGroupId = new Map(stored.map((g) => [g.groupId, g]));
-    
-        // Fetch metadata (name, uuid) only for active groups not already in storage
-        const newGroupIds = activeGroupIds.filter((id) => !storedByGroupId.has(id));
-        const groupMetadata = newGroupIds.length > 0
-          ? await client!.messaging.view.groupsMetadata({ groupIds: newGroupIds, refresh: true })
-          : {};
-    
-        // Only drop a stored group when the chain says we were removed from it. A
-        // group that is merely absent from the events (indexer lag, address
-        // mismatch) stays cached rather than vanishing from the sidebar.
-        for (const storedId of storedByGroupId.keys()) {
-          if ((counts.get(storedId) ?? 1) <= 0) {
-            removeStoredGroup(storedId);
+        const storedIds = new Set(stored.map((g) => g.groupId.toLowerCase()));
+
+        // Cached groups the index doesn't list: removed, another account's, or another chain's.
+        const now = Date.now();
+        for (const group of stored) {
+          const isNew = now - (group.createdAt ?? 0) < NEW_GROUP_GRACE_MS;
+          if (!member.has(group.groupId.toLowerCase()) && !isNew) {
+            removeStoredGroup(group.groupId);
           }
         }
-    
-        // If the group is not in the stored groups, add it
+
+        const newGroupIds = memberGroupIds.filter((id) => !storedIds.has(id.toLowerCase()));
+        const groupMetadata =
+          newGroupIds.length > 0
+            ? await activeClient.messaging.view.groupsMetadata({
+                groupIds: newGroupIds,
+                refresh: true,
+              })
+            : {};
+
         for (const groupId of newGroupIds) {
           const meta = groupMetadata[groupId];
           if (!meta) continue;
           addStoredGroup({
             uuid: meta.uuid,
-            name: await displayGroupName(client!, meta.uuid, meta.name),
+            // v2 groups store `enc:v1:` names on-chain; members decrypt them with the group DEK.
+            name: await displayGroupName(activeClient, meta.uuid, meta.name),
             groupId,
             createdAt: Date.now(),
           });
         }
-    
+
         if (!controller.signal.aborted) {
           setGroups(getStoredGroups());
         }
       } catch (err) {
+        // Keep the cached sidebar; the next discovery (reconnect, refresh) retries.
         if (!controller.signal.aborted) {
           console.error('Group discovery failed:', err);
         }
@@ -284,12 +201,12 @@ export function useGroupDiscovery(
       }
     }
 
-    discover().then();
+    void discover();
 
     return () => {
       controller.abort();
     };
-  }, [address, signerAddress, client, graphqlClient]);
+  }, [address, client, keypair]);
 
   return { groups, loading, refresh, handleDiscovered, handleHidden };
 }
