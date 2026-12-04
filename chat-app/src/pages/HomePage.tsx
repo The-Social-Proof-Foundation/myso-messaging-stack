@@ -169,7 +169,7 @@ export function HomePage() {
               <code className="rounded bg-secondary-200 px-1 dark:bg-secondary-700">
                 VITE_MYSO_GRAPHQL_URL
               </code>{' '}
-              point at a v112 genesis network with social bootstrap completed.
+              point at a reachable network with social bootstrap completed, and that VITE_RELAYER_URL is reachable.
             </>
           )}
         </p>
