@@ -56,6 +56,10 @@ export default defineConfig(({ mode }) => {
         if(origin.includes('*') || !['https:','http:','wss:','ws:'].includes(url.protocol) || url.username || url.password || url.pathname!=='/' || url.search || url.hash) throw new Error('VITE_PASSKEY_CONNECT_ORIGINS requires exact origins');
         origins.add(url.origin);
       }
+      for (const origin of [...origins]) {
+        if (origin.startsWith('https://')) origins.add(`wss://${origin.slice('https://'.length)}`);
+        else if (origin.startsWith('http://')) origins.add(`ws://${origin.slice('http://'.length)}`);
+      }
       const connect=[...origins].join(' ');
       return [{tag:'meta',attrs:{'http-equiv':'Content-Security-Policy',content:
         `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https:; connect-src 'self' ${connect}; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'`},injectTo:'head-prepend'}];
