@@ -16,6 +16,7 @@ import { relayerAuthSigner } from '../relayer-identity';
 import { signAndExecuteTransactionAndWait } from '../sign-and-wait';
 import { zkLoginChainAddress, zkLoginChainSignature } from '../zklogin-signin';
 import { IndexedDbMlsStore } from './mls-store';
+import { enablePhraseBackup, hasParkedDevice, mlsRecovery, parkDevice, resumeParkedDevice, type MlsRecovery } from './mls-recovery';
 
 type MessagingClientLike = {
   messaging: {
@@ -39,7 +40,10 @@ type MessagingClientLike = {
 
 let wasmReady: Promise<MlsWasmModule> | null = null;
 /** Open sessions by wallet: the signed-in human (primary) plus any agents sending as themselves. */
-const sessions = new Map<string, { session: MlsSession; store: IndexedDbMlsStore; release: () => void }>();
+const sessions = new Map<
+  string,
+  { session: MlsSession; store: IndexedDbMlsStore; release: () => void; recovery: MlsRecovery | null }
+>();
 let primaryWallet: string | null = null;
 const opening = new Map<string, Promise<MlsSession | null>>();
 
@@ -138,6 +142,14 @@ function deviceIdFor(wallet: string): string {
   }
 }
 
+function adoptDeviceId(wallet: string, deviceId: string) {
+  try {
+    localStorage.setItem(`myso-mls-device:${wallet.toLowerCase()}`, deviceId);
+  } catch {
+    // ignore
+  }
+}
+
 
 /**
  * Start MLS for `signer` on `client`. Resolves once this tab holds the device lock and the session
@@ -184,6 +196,11 @@ async function openMls(
   }
   const wasm = await loadWasm();
   if (primary) setTabState('starting');
+  const recovery = primary
+    ? await mlsRecovery(client as unknown as { messaging: { transport: unknown } }, relayerAuthSigner(signer), wallet).catch(
+        () => null,
+      )
+    : null;
   // Another tab holds the lock: say so until we get it.
   void navigator.locks.query().then((q) => {
     if (primary && q.held?.some((l) => l.name === `myso-mls:${wallet}`) && tabState === 'starting') {
@@ -195,6 +212,13 @@ async function openMls(
     void navigator.locks.request(`myso-mls:${wallet}`, async () => {
       const store = new IndexedDbMlsStore(wallet);
       try {
+        if (recovery && !(await store.loadDevice().catch(() => null))) {
+          const resumed = await resumeParkedDevice(recovery, store).catch((err) => {
+            console.warn('[mls] could not resume the parked device:', err);
+            return null;
+          });
+          if (resumed) adoptDeviceId(wallet, resumed);
+        }
         // zkLogin certificates are checked by the client's own fullnode (never the relayer);
         // outages and expired proofs read as "unknown" (sends pause), never as invalid.
         const session = await client.messaging.openMlsSession({
@@ -213,10 +237,13 @@ async function openMls(
         const held = new Promise<void>((r) => {
           release = r;
         });
-        sessions.set(wallet, { session, store, release });
+        sessions.set(wallet, { session, store, release, recovery });
         if (primary) {
           primaryWallet = wallet;
           setTabState('ready');
+        }
+        if (recovery) {
+          void enablePhraseBackup(session, recovery).catch((err) => console.warn('[mls] backup setup failed:', err));
         }
         // Own-device history: answer new devices / pick up history sent to this one.
         const selfSync = primary
@@ -277,13 +304,33 @@ export async function stopMls(groupIds: string[]): Promise<void> {
   sessions.clear();
   primaryWallet = null;
   setTabState('off');
-  for (const { session, store, release } of all) {
+  for (const { session, store, release, recovery } of all) {
+    if (recovery && (await keepSeat(session, store, release, recovery))) continue;
     try {
       await session.logout(groupIds);
     } catch {
       await store.clear().catch(() => {});
     }
     release();
+  }
+}
+
+async function keepSeat(
+  session: MlsSession,
+  store: IndexedDbMlsStore,
+  release: () => void,
+  recovery: MlsRecovery,
+): Promise<boolean> {
+  try {
+    await session.backupNow().catch(() => 0);
+    if (await hasParkedDevice(recovery)) return false;
+    release();
+    await parkDevice(recovery, store);
+    await store.clear();
+    return true;
+  } catch (err) {
+    console.warn('[mls] could not park this device; logging it out instead:', err);
+    return false;
   }
 }
 

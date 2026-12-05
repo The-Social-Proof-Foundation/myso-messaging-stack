@@ -9,7 +9,7 @@
  * - Advances the read watermark (deduped — only when maxOrder increases) and
  *   notifies `onReadStateChanged` so the sidebar badge clears instantly
  */
-import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { useState, useEffect, useCallback, useRef, useMemo, useSyncExternalStore } from 'react';
 import {
   BlockedMessagingError,
   createPaidMessagingClient,
@@ -53,6 +53,7 @@ import {
   isTransientMyDataError,
 } from '../lib/format-relayer-error';
 import { mlsErrorMessage, withMlsVerificationRetry } from '../lib/mls/mls-errors';
+import { mlsTabState, onMlsTabState } from '../lib/mls/mls-runtime';
 import { isMessageRecoveryEnabled } from '../lib/messaging-client-factory';
 import { signAndExecuteTransactionAndWait } from '../lib/sign-and-wait';
 import {
@@ -355,6 +356,7 @@ export function useMessages(
   options?: UseMessagesOptions,
 ): UseMessagesResult {
   const { client, signer } = useRequiredMessagingClient();
+  const mlsReady = useSyncExternalStore(onMlsTabState, mlsTabState) === 'ready';
   const pageEngaged = usePageEngaged();
   const pageVisible = usePageVisible();
 
@@ -974,7 +976,7 @@ export function useMessages(
       membershipWait.abort();
       isLoadingInitialRef.current = false;
     };
-  }, [uuid, groupId, client, signer, recoveryEnabled, flushDeliveredAck]);
+  }, [uuid, groupId, client, signer, recoveryEnabled, flushDeliveredAck, mlsReady]);
 
   // Write-through: keep session cache warm across remounts (subscribe/send/edit/pages).
   useEffect(() => {

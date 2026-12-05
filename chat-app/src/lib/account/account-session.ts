@@ -103,6 +103,10 @@ export function chatAccountSigner(): Ed25519Keypair | null {
 }
 
 /** The account's messaging ML-KEM-768 key (derived from the phrase), when unlocked. */
+export function chatAccountPhraseSecret(): Uint8Array | null {
+  return phrase ? decodeMySoPrivateKey(phrase.getSecretKey()).secretKey : null;
+}
+
 export function chatAccountKemKey(): MessagingKemKey | null {
   return kemKey;
 }

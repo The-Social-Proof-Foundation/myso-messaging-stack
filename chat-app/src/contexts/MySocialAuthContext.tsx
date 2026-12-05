@@ -756,6 +756,7 @@ export function MySocialAuthProvider({
     // Close relayer WS (group + user feed) so peers see offline even if we
     // stay on the sign-in page after logout.
     await teardownMessagingPresence();
+    await stopMls(getStoredGroups().map((g) => g.groupId)).catch(() => {});
     const a = authRef.current;
     try {
       if (a) {
@@ -769,8 +770,6 @@ export function MySocialAuthProvider({
       setAccountError(null);
       // Decrypted previews must not outlive the session (iOS parity: logout wipes the vault).
       void clearSealedPreviews();
-      // MLS: leave every group, retire this device's KeyPackages, wipe its sealed state.
-      void stopMls(getStoredGroups().map((g) => g.groupId));
       setSession(null);
       setKeypair(null);
       setIsUsingDevMessengerSigner(false);
