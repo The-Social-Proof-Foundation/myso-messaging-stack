@@ -10,16 +10,17 @@ import {
   type AiSpendReservationRow,
 } from '../../lib/agents/social-api';
 import type {PageFetcher} from '../../lib/pagination';
-import {useAuthenticatedAddress} from '../../contexts/MySocialAuthContext';
+import {useAuthenticatedAddress, useMySocialAuth} from '../../contexts/MySocialAuthContext';
 import {usePaginatedList} from '../usePaginatedList';
 import {agentKeys} from './query-keys';
 
 export function useAiCreditBalance() {
   const address = useAuthenticatedAddress();
+  const {keypair} = useMySocialAuth();
   return useQuery({
     queryKey: agentKeys.aiCredit(address ?? ''),
-    queryFn: () => fetchAiCreditBalance(address!),
-    enabled: Boolean(address),
+    queryFn: () => fetchAiCreditBalance(address!, keypair),
+    enabled: Boolean(address && keypair),
   });
 }
 

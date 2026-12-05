@@ -742,8 +742,19 @@ export function fetchMemoryAccount(address: string): Promise<MemoryAccountRow | 
   return getJsonOrNull(`/profiles/${enc(address)}/memory-account`);
 }
 
-export function fetchAiCreditBalance(address: string): Promise<AiCreditBalanceResponse | null> {
-  return getJsonOrNull(`/profiles/${enc(address)}/ai-credit`);
+export async function fetchAiCreditBalance(
+  address: string,
+  signer?: Signer | null,
+): Promise<AiCreditBalanceResponse | null> {
+  const path = `/profiles/${enc(address)}/ai-credit`;
+  const headers = signer ? await walletAuthHeaders(signer).catch(() => null) : null;
+  if (!headers) return getJsonOrNull(path);
+  const res = await fetch(`${requireBase()}${path}`, {
+    headers: { Accept: 'application/json', ...headers },
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw await readError(res, path);
+  return (await res.json()) as AiCreditBalanceResponse;
 }
 
 export function fetchAiCreditConfig(): Promise<AiCreditConfigRow | null> {
