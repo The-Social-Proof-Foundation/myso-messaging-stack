@@ -1,0 +1,32 @@
+diff --git a/dist/client.mjs b/dist/client.mjs
+index ae01c6e71c3ca5b96dddf516bea938f3a8df0780..54e7f5cbfa3ba5b540b95cd761214f2aefe71466 100644
+--- a/dist/client.mjs
++++ b/dist/client.mjs
+@@ -24,7 +24,11 @@ import { MySoMessagingStackTransactions } from "./transactions.mjs";
+ import { MySoMessagingStackBCS } from "./bcs.mjs";
+ import { MySoMessagingStackDerive } from "./derive.mjs";
+ import { MySoMessagingStackView } from "./view.mjs";
+-import { fromHex, toBase64 } from "@socialproof/myso/utils";
++import { fromHex, normalizeMySoAddress, toBase64 } from "@socialproof/myso/utils";
++function permissionTypeKey(typeName) {
++	const [address = "", ...rest] = typeName.split("::");
++	return [normalizeMySoAddress(address).slice(2), ...rest].join("::");
++}
+ 
+ //#region src/client.ts
+ /**
+@@ -1165,12 +1169,12 @@ var MySoMessagingStackClient = class {
+ 	}
+ 	/** Lowercase wallets holding MessagingReader on-chain (the MLS membership rule's source of truth). */
+ 	async #onChainReaders(groupId) {
+-		const reader = messagingPermissionTypes(this.packageConfig.originalPackageId).MessagingReader;
++		const reader = permissionTypeKey(messagingPermissionTypes(this.packageConfig.originalPackageId).MessagingReader);
+ 		const { members } = await this.#groupsClient.view.getMembers({
+ 			groupId,
+ 			exhaustive: true
+ 		});
+-		return new Set(members.filter((m) => m.permissions.includes(reader)).map((m) => m.address.toLowerCase()));
++		return new Set(members.filter((m) => m.permissions.some((permission) => permissionTypeKey(permission) === reader)).map((m) => m.address.toLowerCase()));
+ 	}
+ 	async #storedMlsRow(groupId, messageId) {
+ 		return (await this.#mls.rows(groupId, { limit: 1e6 })).find((r) => r.messageId === messageId);

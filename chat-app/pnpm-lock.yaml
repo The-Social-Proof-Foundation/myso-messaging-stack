@@ -7,6 +7,11 @@ settings:
 overrides:
   picomatch@>=4.0.0 <4.0.4: ^4.0.4
 
+patchedDependencies:
+  '@socialproof/myso-messaging-stack@0.3.4':
+    hash: 76779a42d2a9e72158bcca64731646af2011098874d85c6ab0a155e7a4d718ef
+    path: patches/@socialproof__myso-messaging-stack@0.3.4.patch
+
 importers:
 
   .:
@@ -49,7 +54,7 @@ importers:
         version: 0.0.1(@socialproof/bcs@0.0.2)(@socialproof/myso@0.0.4(typescript@5.8.3))
       '@socialproof/myso-messaging-stack':
         specifier: ^0.3.4
-        version: 0.3.4(@socialproof/bcs@0.0.2)(@socialproof/mydata@0.0.4(@socialproof/myso@0.0.4(typescript@5.8.3)))(@socialproof/myso-groups@0.0.1(@socialproof/bcs@0.0.2)(@socialproof/myso@0.0.4(typescript@5.8.3)))(@socialproof/myso@0.0.4(typescript@5.8.3))
+        version: 0.3.4(patch_hash=76779a42d2a9e72158bcca64731646af2011098874d85c6ab0a155e7a4d718ef)(@socialproof/bcs@0.0.2)(@socialproof/mydata@0.0.4(@socialproof/myso@0.0.4(typescript@5.8.3)))(@socialproof/myso-groups@0.0.1(@socialproof/bcs@0.0.2)(@socialproof/myso@0.0.4(typescript@5.8.3)))(@socialproof/myso@0.0.4(typescript@5.8.3))
       '@socialproof/myso-mls':
         specifier: 0.1.0
         version: 0.1.0
@@ -5247,7 +5252,7 @@ snapshots:
       '@socialproof/bcs': 0.0.2
       '@socialproof/myso': 0.0.4(typescript@5.8.3)
 
-  '@socialproof/myso-messaging-stack@0.3.4(@socialproof/bcs@0.0.2)(@socialproof/mydata@0.0.4(@socialproof/myso@0.0.4(typescript@5.8.3)))(@socialproof/myso-groups@0.0.1(@socialproof/bcs@0.0.2)(@socialproof/myso@0.0.4(typescript@5.8.3)))(@socialproof/myso@0.0.4(typescript@5.8.3))':
+  '@socialproof/myso-messaging-stack@0.3.4(patch_hash=76779a42d2a9e72158bcca64731646af2011098874d85c6ab0a155e7a4d718ef)(@socialproof/bcs@0.0.2)(@socialproof/mydata@0.0.4(@socialproof/myso@0.0.4(typescript@5.8.3)))(@socialproof/myso-groups@0.0.1(@socialproof/bcs@0.0.2)(@socialproof/myso@0.0.4(typescript@5.8.3)))(@socialproof/myso@0.0.4(typescript@5.8.3))':
     dependencies:
       '@noble/hashes': 2.0.1
       '@noble/post-quantum': 0.5.4

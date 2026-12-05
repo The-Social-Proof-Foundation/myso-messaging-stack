@@ -7,7 +7,7 @@ import type { MyDataClient } from '@socialproof/mydata';
 import type { Signer } from '@socialproof/myso/cryptography';
 import type { ClientWithCoreApi } from '@socialproof/myso/client';
 import type { Transaction } from '@socialproof/myso/transactions';
-import { fromHex, toBase64 } from '@socialproof/myso/utils';
+import { fromHex, normalizeMySoAddress, toBase64 } from '@socialproof/myso/utils';
 
 import { BlockedMessagingError, BlockGatingClient } from './block-gating.js';
 import { emojiToStorage } from './emoji.js';
@@ -225,6 +225,12 @@ class AttachmentResolutionError extends MySoMessagingStackClientError {
 		super('attachment metadata unavailable');
 		this.cause = cause;
 	}
+}
+
+
+function permissionTypeKey(typeName: string): string {
+	const [address = '', ...rest] = typeName.split('::');
+	return [normalizeMySoAddress(address).slice(2), ...rest].join('::');
 }
 
 export class MySoMessagingStackClient<TApproveContext = void> {
@@ -1497,9 +1503,13 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 
 	/** Lowercase wallets holding MessagingReader on-chain (the MLS membership rule's source of truth). */
 	async #onChainReaders(groupId: string): Promise<Set<string>> {
-		const reader = messagingPermissionTypes(this.packageConfig.originalPackageId).MessagingReader;
+		const reader = permissionTypeKey(messagingPermissionTypes(this.packageConfig.originalPackageId).MessagingReader);
 		const { members } = await this.#groupsClient.view.getMembers({ groupId, exhaustive: true });
-		return new Set(members.filter((m) => m.permissions.includes(reader)).map((m) => m.address.toLowerCase()));
+		return new Set(
+			members
+				.filter((m) => m.permissions.some((permission) => permissionTypeKey(permission) === reader))
+				.map((m) => m.address.toLowerCase()),
+		);
 	}
 
 	async #storedMlsRow(groupId: string, messageId: string): Promise<UnwrappedRow | undefined> {
