@@ -28,7 +28,6 @@ import {
 } from './social-account';
 import {
   clearDeviceMnemonic,
-  discoverVaultPasskey,
   enrollDeviceMnemonic,
   enrollVaultPasskey,
   evaluatePasskeyPrf,
@@ -452,98 +451,40 @@ export function isChatPhraseSession(): boolean {
   }
 }
 
-async function passkeyVault(credentialId: string): Promise<EncryptedVault> {
-  const response = await fetch(`${saltApi()}/wallet-vault/passkey?credentialId=${encodeURIComponent(credentialId)}`);
-  if (response.status === 404) throw new AccountUnlockError('This passkey isn’t linked to an account.');
-  if (!response.ok) throw new AccountUnlockError('Could not load your account. Try again.');
-  const body = (await response.json()) as Record<string, unknown>;
-  const str = (key: string) => (typeof body[key] === 'string' ? (body[key] as string) : null);
-  const address = str('address');
-  const vault = str('vault');
-  const prfSalt = str('prfSalt');
-  const prfWrappedWek = str('prfWrappedWek');
-  if (!address || !vault || !prfSalt || !prfWrappedWek || typeof body.version !== 'number') {
-    throw new AccountUnlockError('This passkey isn’t linked to an account.');
+export async function adoptChatPhraseSignIn(result: {
+  mnemonic: string;
+  accessToken: string;
+  refreshToken?: string;
+  expiresIn?: number;
+}): Promise<string> {
+  const key = Ed25519Keypair.deriveKeypair(result.mnemonic.trim(), PHRASE_DERIVATION_PATH);
+  const response = await fetch(`${saltApi()}/account`, { headers: { Authorization: `Bearer ${result.accessToken}` } });
+  if (!response.ok) throw new AccountUnlockError('Could not load your account.');
+  const stored = toStored((await response.json()) as AccountResponse);
+  if (stored.kind !== 'social') {
+    throw new AccountUnlockError('Messaging needs an Apple or Google account. Sign in with one of those.');
   }
-  return {
-    version: body.version,
-    address,
-    credentialId: str('credentialId') ?? credentialId,
-    prfSalt,
-    prfWrappedWek,
-    passkeyRpId: null,
-    recoveryWrappedWek: '',
-    recoveryKdfSalt: '',
-    vault,
-  };
-}
-
-type AccountSessionResponse = AccountResponse & {
-  session_access_token: string;
-  refresh_token?: string;
-  expires_in: number;
-};
-
-async function phraseLookupSession(key: Ed25519Keypair): Promise<AccountSessionResponse> {
-  const { config, error } = readMySocialAuthConfig();
-  if (!config) throw new Error(error || 'MySocial auth is not configured.');
-  const phrasePublicKey = toHex(key.getPublicKey().toRawBytes());
-  const challenge = await fetch(`${saltApi()}/account/challenge`, { method: 'POST' });
-  if (!challenge.ok) throw new AccountUnlockError('Could not start sign-in. Try again.');
-  const { nonce } = (await challenge.json()) as { nonce?: string };
-  if (!nonce) throw new AccountUnlockError('Sign-in challenge was empty.');
-  const response = await fetch(`${saltApi()}/account/lookup`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      phrasePublicKey,
-      signature: await simpleSignature(key, `mysocial/account-lookup/v1\n${phrasePublicKey}\n${nonce}`),
-      nonce,
-      clientId: config.clientId,
-    }),
-  });
-  if (response.status === 404) throw new AccountUnlockError('This passkey isn’t linked to an account.');
-  if (!response.ok) throw new AccountUnlockError('Could not sign in. Try again.');
-  return (await response.json()) as AccountSessionResponse;
-}
-
-export async function signInChatAccountWithPasskey(): Promise<void> {
-  const passkey = await discoverVaultPasskey();
-  if (!passkey) throw new AccountUnlockError('Passkey sign-in was cancelled.');
-  let mnemonic: string;
-  try {
-    const record = await passkeyVault(passkey.credentialId);
-    const wek = await unwrapWek(record.prfWrappedWek ?? '', record.prfSalt ?? '', passkey.prfOutput, WEK_INFO);
-    try {
-      mnemonic = (await openVault(record, wek)).mnemonic;
-    } finally {
-      wek.fill(0);
-    }
-  } finally {
-    passkey.prfOutput.fill(0);
+  if (!verifyAccountMembers(stored) || !isPhraseMember(stored, key)) {
+    throw new AccountUnlockError("This account doesn't match its keys.");
   }
-  const key = Ed25519Keypair.deriveKeypair(mnemonic, PHRASE_DERIVATION_PATH);
-  const body = await phraseLookupSession(key);
-  const stored = toStored(body);
-  if (stored.kind !== 'social' || !verifyAccountMembers(stored) || !isPhraseMember(stored, key)) {
-    throw new AccountUnlockError("This passkey's account doesn't match its keys.");
-  }
-  await enrollDeviceMnemonic(mnemonic);
+  await enrollDeviceMnemonic(result.mnemonic.trim());
   writeStoredAccount(stored);
   account = stored;
   localStorage.setItem(PHRASE_SESSION_KEY, '1');
+  const sub = sessionSubject(result.accessToken);
   setAuthSessionRaw(
     JSON.stringify({
-      access_token: body.session_access_token,
-      session_access_token: body.session_access_token,
-      refresh_token: body.refresh_token,
-      sub: sessionSubject(body.session_access_token),
-      user: { address: stored.address, sub: sessionSubject(body.session_access_token) },
-      expires_at: Date.now() + body.expires_in * 1000,
+      access_token: result.accessToken,
+      session_access_token: result.accessToken,
+      refresh_token: result.refreshToken,
+      sub,
+      user: { address: stored.address, sub },
+      expires_at: Date.now() + (result.expiresIn ?? 3600) * 1000,
     }),
   );
   setUnlocked(stored, key);
   window.dispatchEvent(new CustomEvent('mysocial-auth-session-changed'));
+  return stored.address;
 }
 
 export async function resumeChatPhraseSession(): Promise<ChatAccountStatus> {

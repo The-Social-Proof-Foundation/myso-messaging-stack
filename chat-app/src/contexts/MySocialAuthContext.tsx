@@ -60,7 +60,6 @@ import {
   isChatPhraseSession,
   prepareChatAccount,
   resumeChatPhraseSession,
-  signInChatAccountWithPasskey,
   subscribeChatAccount,
   unlockChatAccountWithPasskey,
   unlockChatAccountWithPhrase,
@@ -145,7 +144,6 @@ interface MySocialAuthContextValue {
   accountLocked: boolean;
   unlockAccountWithPasskey: () => Promise<void>;
   unlockAccountWithPhrase: (phrase: string, savePasskey?: boolean) => Promise<void>;
-  loginWithPasskey: () => Promise<void>;
 }
 
 const MySocialAuthContext = createContext<MySocialAuthContextValue | null>(null);
@@ -693,20 +691,6 @@ export function MySocialAuthProvider({
     };
   }, [isPhraseSession, accountNonce]);
 
-  const loginWithPasskey = useCallback(async () => {
-    setSignInError(null);
-    try {
-      await signInChatAccountWithPasskey();
-      const stored = readStoredAuthSession();
-      if (stored) {
-        hadSessionRef.current = true;
-        setSession(stored);
-      }
-    } catch (e) {
-      setSignInError(e instanceof Error ? e.message : 'Passkey sign-in failed.');
-    }
-  }, []);
-
   const unlockAccountWithPasskey = useCallback(() => unlockChatAccountWithPasskey(), []);
   const unlockAccountWithPhrase = useCallback(
     (phrase: string, savePasskey?: boolean) => unlockChatAccountWithPhrase(phrase, savePasskey),
@@ -743,7 +727,7 @@ export function MySocialAuthProvider({
           setSession(stored);
           hadSessionRef.current = true;
         }
-        const zkKeypair = zkLoginEphemeralKeypair();
+        const zkKeypair = isChatPhraseSession() ? null : zkLoginEphemeralKeypair();
         if (zkKeypair) {
           setKeypair(zkKeypair);
           setDeriveKeyError(null);
@@ -866,7 +850,6 @@ export function MySocialAuthProvider({
       accountLocked: (isZkBase || isPhraseSession) && accountStatus === 'locked' && !accountPreparing,
       unlockAccountWithPasskey,
       unlockAccountWithPhrase,
-      loginWithPasskey,
     }),
     [
       auth,
@@ -891,7 +874,6 @@ export function MySocialAuthProvider({
       accountStatus,
       unlockAccountWithPasskey,
       unlockAccountWithPhrase,
-      loginWithPasskey,
     ],
   );
 

@@ -1,5 +1,4 @@
-import { useEffect, useState } from 'react';
-import { Fingerprint } from 'lucide-react';
+import { useEffect } from 'react';
 import {
   useMessagingClient,
   useMessagingClientInitError,
@@ -7,7 +6,6 @@ import {
 } from '../contexts/MessagingClientContext';
 import { useMySocialAuth } from '../contexts/MySocialAuthContext';
 import { AuthenticatedApp } from '../components/AuthenticatedApp';
-import { Button } from '../components/Button';
 import { TxStatusOverlay } from '../components/TxStatusOverlay';
 import { UnlockAccountScreen } from '../components/UnlockAccountScreen';
 import { useSignInStatus } from '../hooks/useSignInStatus';
@@ -28,9 +26,7 @@ export function HomePage() {
     finishLoginCelebration,
     logout,
     accountLocked,
-    loginWithPasskey,
   } = useMySocialAuth();
-  const [passkeyBusy, setPasskeyBusy] = useState(false);
 
   const messagingClient = useMessagingClient();
   const messagingClientInitError = useMessagingClientInitError();
@@ -82,17 +78,6 @@ export function HomePage() {
           Sign in with your MySocial account to open your wallet and use
           messaging.
         </p>
-        <Button
-          disabled={passkeyBusy}
-          onClick={() => {
-            setPasskeyBusy(true);
-            void loginWithPasskey().finally(() => setPasskeyBusy(false));
-          }}
-          className="gap-2"
-        >
-          <Fingerprint className="h-4 w-4" aria-hidden />
-          {passkeyBusy ? 'Signing in…' : 'Sign in with passkey'}
-        </Button>
         {signInError && (
           <p className="text-center text-sm text-danger-500 dark:text-danger-400">
             {signInError}

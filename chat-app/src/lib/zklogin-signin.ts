@@ -35,6 +35,7 @@ import {
 } from './zklogin/persist';
 import { zkLoginProverNetwork } from './zklogin/prover-network';
 import {
+  adoptChatPhraseSignIn,
   chatAccountAddress,
   chatAccountPersonalMessageSignature,
   chatAccountTransactionSignature,
@@ -96,8 +97,9 @@ type AuthResult = {
   refresh_token?: string;
   expires_in?: number;
   error?: string;
-  user?: { address?: string; sub?: string; email?: string; name?: string };
+  user?: { address?: string; sub?: string; email?: string; name?: string; accountKind?: string };
   signingKey?: string;
+  mnemonic?: string;
 };
 
 const ACCOUNT_SWITCH_FLAG = 'mysocial_zklogin_account_switch';
@@ -1035,7 +1037,7 @@ export async function resumePendingZkLogin(): Promise<{ address: string; keypair
 export async function signInWithZkLogin(
   provider: 'google' | 'apple' | 'none' = 'none',
   options?: { onAuthWindowClosed?: () => void },
-): Promise<{ address: string; keypair: Ed25519Keypair }> {
+): Promise<{ address: string; keypair: Ed25519Keypair | null }> {
   try {
     return await runZkLoginPopup(provider, options);
   } catch (err) {
@@ -1048,7 +1050,7 @@ export async function signInWithZkLogin(
 async function runZkLoginPopup(
   provider: 'google' | 'apple' | 'none' = 'none',
   options?: { onAuthWindowClosed?: () => void },
-): Promise<{ address: string; keypair: Ed25519Keypair }> {
+): Promise<{ address: string; keypair: Ed25519Keypair | null }> {
   const { nonce, state } = await beginZkLogin();
   const { clientId, authOrigin, redirectUri } = authConfig();
   const params = new URLSearchParams({
@@ -1103,6 +1105,19 @@ async function runZkLoginPopup(
   }
   if (message.type === 'MYSOCIAL_AUTH_ERROR') throw new Error(message.error || 'Sign-in failed.');
   if (message.nonce !== nonce || message.state !== state) throw new Error('Sign-in nonce did not match.');
+  if (!message.id_token && message.mnemonic) {
+    const accessToken = message.session_access_token ?? message.access_token;
+    if (!accessToken) throw new Error('Sign-in did not return a session.');
+    options?.onAuthWindowClosed?.();
+    await clearPersistedZkLoginSigner();
+    const address = await adoptChatPhraseSignIn({
+      mnemonic: message.mnemonic,
+      accessToken,
+      refreshToken: message.refresh_token,
+      expiresIn: message.expires_in,
+    });
+    return { address, keypair: null };
+  }
   const token = oauthTokenFromAuthResult(message);
   if (!token) throw new Error('Sign-in did not return an OAuth token.');
   options?.onAuthWindowClosed?.();
