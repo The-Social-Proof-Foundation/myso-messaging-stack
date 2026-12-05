@@ -350,6 +350,8 @@ function localAttachmentHandles(files: AttachmentFile[]): AttachmentHandle[] {
   });
 }
 
+const SUBSCRIPTION_RETRY_MS = 3_000;
+
 export function useMessages(
   uuid: string,
   groupId: string,
@@ -1082,6 +1084,9 @@ export function useMessages(
         if (controller.signal.aborted) return;
         console.error('Subscription error:', err);
       }
+      if (controller.signal.aborted || uuidRef.current !== uuid) return;
+      await new Promise((resolve) => setTimeout(resolve, SUBSCRIPTION_RETRY_MS));
+      if (!controller.signal.aborted && uuidRef.current === uuid) await startSubscription();
     }
 
     startSubscription().then();
