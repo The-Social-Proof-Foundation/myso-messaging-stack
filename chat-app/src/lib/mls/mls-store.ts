@@ -36,7 +36,7 @@ const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, '
 const unhex = (s: string) => Uint8Array.from(s.match(/../g) ?? [], (h) => parseInt(h, 16));
 
 /** JSON codec that survives Uint8Array and bigint fields. */
-export function encode(value: unknown): Uint8Array {
+function encode(value: unknown): Uint8Array {
   return new TextEncoder().encode(
     JSON.stringify(value, (_k, v) =>
       v instanceof Uint8Array ? { $b: hex(v) } : typeof v === 'bigint' ? { $n: v.toString() } : v,
@@ -44,7 +44,7 @@ export function encode(value: unknown): Uint8Array {
   );
 }
 
-export function decode<T>(bytes: Uint8Array): T {
+function decode<T>(bytes: Uint8Array): T {
   return JSON.parse(new TextDecoder().decode(bytes), (_k, v) =>
     v && typeof v === 'object' && '$b' in v ? unhex(v.$b) : v && typeof v === 'object' && '$n' in v ? BigInt(v.$n) : v,
   ) as T;
@@ -189,10 +189,6 @@ export class IndexedDbMlsStore implements MlsStateStore {
       if (value !== null) out.push([id, value]);
     }
     return out;
-  }
-
-  async importState(entries: [string, unknown][]) {
-    for (const [id, value] of entries) await this.#put(id, value);
   }
 
   async clear() {

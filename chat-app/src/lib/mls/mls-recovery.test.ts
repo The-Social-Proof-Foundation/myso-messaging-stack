@@ -25,23 +25,35 @@ function fakeRelayer() {
   };
 }
 
-function fakeStore(entries: [string, unknown][] = []) {
-  let state = [...entries];
+function fakeStore(device: { deviceId: string; snapshot: Uint8Array } | null = null, cursors: Record<string, number> = {}) {
+  const state = { device, cursors: { ...cursors }, meta: { stale: 'x' } as Record<string, string> };
   return {
-    async exportState() {
-      return state;
+    state,
+    async loadDevice() {
+      return state.device;
     },
-    async importState(next: [string, unknown][]) {
-      state = [...state, ...next];
+    async saveDevice(next: { deviceId: string; snapshot: Uint8Array }) {
+      state.device = next;
+    },
+    async setCursor(groupId: string, order: number) {
+      state.cursors[groupId] = order;
+    },
+    async exportState(): Promise<[string, unknown][]> {
+      return [
+        ...(state.device ? [['device', state.device] as [string, unknown]] : []),
+        ...Object.entries(state.cursors).map(([g, n]) => [`cursor:${g}`, n] as [string, unknown]),
+        ['meta:backup-key', 'k'],
+      ];
     },
     async clear() {
-      state = [];
-    },
-    get state() {
-      return state;
+      state.device = null;
+      state.cursors = {};
+      state.meta = {};
     },
   };
 }
+
+const asStore = (s: unknown) => s as IndexedDbMlsStore;
 
 async function recovery(): Promise<MlsRecovery> {
   const wallet = '0xabc';
@@ -55,33 +67,27 @@ async function recovery(): Promise<MlsRecovery> {
 }
 
 describe('parked MLS device', () => {
-  it('parks the device state and resumes it once on another browser', async () => {
+  it('parks the device and resumes it once on another browser', async () => {
     const r = await recovery();
-    const device = { deviceId: 'web-parked', snapshot: new Uint8Array([1, 2, 3]) };
-    const source = fakeStore([
-      ['device', device],
-      ['cursor:0x1', 5],
-      ['meta:backup-key', 'k'],
-    ]);
-    await parkDevice(r, source as unknown as IndexedDbMlsStore);
+    const device = { deviceId: 'ios-parked', snapshot: new Uint8Array([1, 2, 3]) };
+    await parkDevice(r, asStore(fakeStore(device, { '0x1': 5, 'self:0xabc': 2 })));
     expect(await hasParkedDevice(r)).toBe(true);
 
-    const target = fakeStore([['meta:stale', 'x']]);
-    expect(await resumeParkedDevice(r, target as unknown as IndexedDbMlsStore)).toBe('web-parked');
-    expect(target.state).toEqual([
-      ['device', device],
-      ['cursor:0x1', 5],
-      ['meta:backup-key', 'k'],
-    ]);
+    const target = fakeStore();
+    expect(await resumeParkedDevice(r, asStore(target))).toBe('ios-parked');
+    expect(target.state.device).toEqual(device);
+    expect(target.state.cursors).toEqual({ '0x1': 5, 'self:0xabc': 2 });
+    expect(target.state.meta).toEqual({});
     expect(await hasParkedDevice(r)).toBe(false);
-    expect(await resumeParkedDevice(r, fakeStore() as unknown as IndexedDbMlsStore)).toBeNull();
+    expect(await resumeParkedDevice(r, asStore(fakeStore()))).toBeNull();
   });
 
-  it('ignores a parked seat sealed under another account key', async () => {
+  it('discards a parked seat it cannot open', async () => {
     const r = await recovery();
-    await parkDevice(r, fakeStore([['device', { deviceId: 'web-a', snapshot: new Uint8Array([9]) }]]) as unknown as IndexedDbMlsStore);
-    const other = { ...r, park: await deriveBackupKey(new Uint8Array(32).fill(8), r.wallet) };
-    other.park = { ...other.park, keyId: r.park.keyId };
-    expect(await resumeParkedDevice(other, fakeStore() as unknown as IndexedDbMlsStore)).toBeNull();
+    await parkDevice(r, asStore(fakeStore({ deviceId: 'web-a', snapshot: new Uint8Array([9]) })));
+    const wrong = await deriveBackupKey(new Uint8Array(32).fill(8), r.wallet);
+    const other = { ...r, park: { ...wrong, keyId: r.park.keyId } };
+    expect(await resumeParkedDevice(other, asStore(fakeStore()))).toBeNull();
+    expect(await hasParkedDevice(r)).toBe(false);
   });
 });
