@@ -146,7 +146,7 @@ export function socialAccountSigner(stored: StoredAccount, key: Ed25519Keypair):
 
 function setUnlocked(stored: StoredAccount, key: Ed25519Keypair): void {
   phrase = key;
-  signer = socialAccountSigner(stored, key);
+  signer = stored.kind === 'phrase' ? key : socialAccountSigner(stored, key);
   kemKey = deriveMessagingKemKey(decodeMySoPrivateKey(key.getSecretKey()).secretKey);
   notify();
 }
@@ -461,9 +461,6 @@ export async function adoptChatPhraseSignIn(result: {
   const response = await fetch(`${saltApi()}/account`, { headers: { Authorization: `Bearer ${result.accessToken}` } });
   if (!response.ok) throw new AccountUnlockError('Could not load your account.');
   const stored = toStored((await response.json()) as AccountResponse);
-  if (stored.kind !== 'social') {
-    throw new AccountUnlockError('Messaging needs an Apple or Google account. Sign in with one of those.');
-  }
   if (!verifyAccountMembers(stored) || !isPhraseMember(stored, key)) {
     throw new AccountUnlockError("This account doesn't match its keys.");
   }
@@ -492,7 +489,7 @@ export async function resumeChatPhraseSession(): Promise<ChatAccountStatus> {
   const response = await fetch(`${saltApi()}/account`, { headers: { Authorization: `Bearer ${accessToken}` } });
   if (!response.ok) throw new Error('Could not load your account.');
   const stored = toStored((await response.json()) as AccountResponse);
-  if (stored.kind !== 'social' || !verifyAccountMembers(stored)) {
+  if (!verifyAccountMembers(stored)) {
     throw new Error("This account's keys don't match its address.");
   }
   writeStoredAccount(stored);
