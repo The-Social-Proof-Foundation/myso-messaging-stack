@@ -32,6 +32,7 @@ type MessagingClientLike = {
         };
       };
     }): Promise<MlsSession>;
+    attachMlsSession(session: MlsSession, options?: { primary?: boolean }): void;
     mlsSession?: MlsSession;
   };
 };
@@ -40,6 +41,16 @@ let wasmReady: Promise<MlsWasmModule> | null = null;
 /** Open sessions by wallet: the signed-in human (primary) plus any agents sending as themselves. */
 const sessions = new Map<string, { session: MlsSession; store: IndexedDbMlsStore; release: () => void }>();
 let primaryWallet: string | null = null;
+const opening = new Map<string, Promise<MlsSession | null>>();
+
+export function attachPrimaryMls(
+  client: { messaging: { attachMlsSession(session: MlsSession, options?: { primary?: boolean }): void } },
+  wallet: string,
+): void {
+  if (primaryWallet !== wallet.toLowerCase()) return;
+  const session = sessions.get(primaryWallet)?.session;
+  if (session) client.messaging.attachMlsSession(session, { primary: true });
+}
 
 /**
  * This tab's MLS state for the signed-in user, for UI copy:
@@ -140,9 +151,33 @@ export async function startMls(
   // The account the device belongs to (zkLogin: the zkLogin address, which survives sign-ins;
   // the ephemeral key changes every time). Device id, lock and store are keyed by it.
   const wallet = relayerAuthSigner(signer).toMySoAddress().toLowerCase();
-  const existing = sessions.get(wallet);
-  if (existing) return existing.session;
   const primary = options.primary ?? true;
+  const existing = sessions.get(wallet);
+  if (existing) {
+    client.messaging.attachMlsSession(existing.session, { primary });
+    return existing.session;
+  }
+  const inFlight = opening.get(wallet);
+  if (inFlight) {
+    const session = await inFlight;
+    if (session) client.messaging.attachMlsSession(session, { primary });
+    return session;
+  }
+  const started = openMls(client, signer, wallet, primary);
+  opening.set(wallet, started);
+  try {
+    return await started;
+  } finally {
+    opening.delete(wallet);
+  }
+}
+
+async function openMls(
+  client: MessagingClientLike,
+  signer: Signer,
+  wallet: string,
+  primary: boolean,
+): Promise<MlsSession | null> {
   if (typeof navigator === 'undefined' || !navigator.locks) {
     if (primary) setTabState('failed');
     return null;

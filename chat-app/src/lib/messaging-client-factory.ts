@@ -7,6 +7,7 @@ import {
 import { ensureKemKeyPublished, KemKeyMismatchError, kemPublicKeyLookup, loadOrCreateKemKey } from './kem-key';
 import type { Signer } from '@socialproof/myso/cryptography';
 import { relayerAuthSigner } from './relayer-identity';
+import { attachPrimaryMls } from './mls/mls-runtime';
 import {
   JsonRpcHTTPTransport,
   MySoJsonRpcClient,
@@ -221,5 +222,6 @@ export async function createFreshMessagingClient(
     if (!(err instanceof KemKeyMismatchError)) throw err;
     console.error('[chat-app]', err.message);
   }
+  attachPrimaryMls(client, wallet);
   return client;
 }
