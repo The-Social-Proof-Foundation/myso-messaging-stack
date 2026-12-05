@@ -85,6 +85,9 @@ export function MessagingClientProvider({
         // Best-effort last-seen; live offline comes from WS close.
       }
       activeClient.messaging.disconnect();
+      clientRef.current = null;
+      cachedSignerAddressRef.current = null;
+      setClient(null);
     });
     return () => registerMessagingPresenceTeardown(null);
   }, []);
@@ -105,6 +108,7 @@ export function MessagingClientProvider({
       }
       clearMessageCache();
       cachedSignerAddressRef.current = address;
+      setClient(null);
     }
 
     if (!keypair) {

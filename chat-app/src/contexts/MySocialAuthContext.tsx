@@ -755,8 +755,8 @@ export function MySocialAuthProvider({
     clearProactiveRefreshTimer();
     // Close relayer WS (group + user feed) so peers see offline even if we
     // stay on the sign-in page after logout.
-    await teardownMessagingPresence();
     await stopMls(getStoredGroups().map((g) => g.groupId)).catch(() => {});
+    await teardownMessagingPresence();
     const a = authRef.current;
     try {
       if (a) {
