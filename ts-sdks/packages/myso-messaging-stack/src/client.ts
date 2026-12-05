@@ -234,6 +234,7 @@ function permissionTypeKey(typeName: string): string {
 }
 
 const MLS_SUBSCRIBE_CATCH_UP = 200;
+const READERS_CACHE_MS = 60_000;
 
 export class MySoMessagingStackClient<TApproveContext = void> {
 	#packageConfig: MySoMessagingStackPackageConfig;
@@ -930,79 +931,87 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 		const { groupId, encryptionHistoryId } = this.derive.resolveGroupRef(options.groupRef);
 		const approveContext = this.#approveContextSpread(options);
 		let mlsAfter = options.afterOrder;
+		const unwatch = this.#mls?.watch(groupId);
 
-		for await (const event of this.transport.subscribe({
-			signer: options.signer,
-			groupId,
-			afterOrder: options.afterOrder,
-			signal: options.signal,
-		})) {
-			switch (event.type) {
-				case 'message.created':
-				case 'message.deleted':
-				case 'message.edited': {
-					let mlsGroup = false;
-					try {
-						mlsGroup = await this.#readsMls(groupId);
-					} catch {
-						break; // `mls1` group not readable here yet; the next event retries
-					}
-					if (mlsGroup) {
-						// Any new row (message, event, commit) advances the ordered MLS log.
+		try {
+			for await (const event of this.transport.subscribe({
+				signer: options.signer,
+				groupId,
+				afterOrder: options.afterOrder,
+				signal: options.signal,
+			})) {
+				if (event.type === 'message.created' && (event.message.kind === 'system' || event.message.kind === 'commit')) {
+					this.#readersCache.delete(groupId.toLowerCase());
+				}
+				switch (event.type) {
+					case 'message.created':
+					case 'message.deleted':
+					case 'message.edited': {
+						let mlsGroup = false;
 						try {
-							const fresh = await this.#mls!.sync(groupId);
-							const floor = mlsAfter;
-							const rows =
-								floor === undefined
-									? fresh
-									: (await this.#mls!.rows(groupId, { limit: MLS_SUBSCRIBE_CATCH_UP })).filter((r) => r.order > floor);
-							for (const r of rows) mlsAfter = Math.max(mlsAfter ?? r.order, r.order);
-							for (const message of await this.#decryptUnwrapped(rows, { groupId, encryptionHistoryId }, approveContext)) {
-								yield { type: 'message', message };
-							}
+							mlsGroup = await this.#readsMls(groupId);
 						} catch {
-							// Retried on the next event / page load.
+							break; // `mls1` group not readable here yet; the next event retries
+						}
+						if (mlsGroup) {
+							// Any new row (message, event, commit) advances the ordered MLS log.
+							try {
+								const fresh = await this.#mls!.sync(groupId, event.type === 'message.created' ? [event.message] : undefined);
+								const floor = mlsAfter;
+								const rows =
+									floor === undefined
+										? fresh
+										: (await this.#mls!.rows(groupId, { limit: MLS_SUBSCRIBE_CATCH_UP })).filter((r) => r.order > floor);
+								for (const r of rows) mlsAfter = Math.max(mlsAfter ?? r.order, r.order);
+								for (const message of await this.#decryptUnwrapped(rows, { groupId, encryptionHistoryId }, approveContext)) {
+									yield { type: 'message', message };
+								}
+							} catch {
+								// Retried on the next event / page load.
+							}
+							break;
+						}
+						try {
+							const message = await this.#decryptMessage(
+								event.message,
+								{ groupId, encryptionHistoryId },
+								approveContext,
+							);
+							yield { type: 'message', message };
+						} catch {
+							// Skip messages that fail decryption (e.g. key not available yet).
 						}
 						break;
 					}
-					try {
-						const message = await this.#decryptMessage(
-							event.message,
-							{ groupId, encryptionHistoryId },
-							approveContext,
-						);
-						yield { type: 'message', message };
-					} catch {
-						// Skip messages that fail decryption (e.g. key not available yet).
-					}
-					break;
+					case 'typing.start':
+						yield {
+							type: 'typing',
+							typing: {
+								member: event.typing.member,
+								typing: true,
+								expiresAt: event.typing.expiresAt,
+							},
+						};
+						break;
+					case 'typing.stop':
+						yield {
+							type: 'typing',
+							typing: { member: event.typing.member, typing: false },
+						};
+						break;
+					case 'presence.updated':
+						yield {
+							type: 'presence',
+							presence: { member: event.presence.member, online: event.presence.online },
+						};
+						break;
+					case 'receipt.updated':
+						yield { type: 'receipt', receipt: event.receipt };
+						break;
 				}
-				case 'typing.start':
-					yield {
-						type: 'typing',
-						typing: {
-							member: event.typing.member,
-							typing: true,
-							expiresAt: event.typing.expiresAt,
-						},
-					};
-					break;
-				case 'typing.stop':
-					yield {
-						type: 'typing',
-						typing: { member: event.typing.member, typing: false },
-					};
-					break;
-				case 'presence.updated':
-					yield {
-						type: 'presence',
-						presence: { member: event.presence.member, online: event.presence.online },
-					};
-					break;
-				case 'receipt.updated':
-					yield { type: 'receipt', receipt: event.receipt };
-					break;
 			}
+		} finally {
+			unwatch?.();
 		}
 	}
 
@@ -1192,7 +1201,7 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 		const { groupId, encryptionHistoryId } = params.groupIds;
 		const kind = relayerKindForEnvelope(params.envelope);
 		const senderSession = this.#senderMlsSession(groupId, params.senderAddress);
-		const readers = this.#e2eeFlag(groupId).then((flag) => (flag === 'mls1' ? this.#onChainReaders(groupId) : null));
+		const readers = this.#e2eeFlag(groupId).then((flag) => (flag === 'mls1' ? this.#cachedReaders(groupId) : null));
 		senderSession.catch(() => {});
 		readers.catch(() => {});
 		const keyVersion = await this.view.getCurrentKeyVersion({ encryptionHistoryId });
@@ -1258,11 +1267,13 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 		});
 		if (mls) {
 			// MLS never hands our own message back; keep the readable copy now.
-			const stored = await this.transport.fetchMessage({
-				signer: params.signer,
-				messageId: result.messageId,
-				groupId,
-			});
+			const stored =
+				result.message ??
+				(await this.transport.fetchMessage({
+					signer: params.signer,
+					messageId: result.messageId,
+					groupId,
+				}));
 			// Stored in the reading (primary) session so the human's view shows it too.
 			await (this.#mls ?? sender!).storeOwn(groupId, {
 				...stored,
@@ -1515,6 +1526,18 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 	}
 
 	/** Lowercase wallets holding MessagingReader on-chain (the MLS membership rule's source of truth). */
+	#readersCache = new Map<string, { readers: Promise<Set<string>>; at: number }>();
+
+	#cachedReaders(groupId: string): Promise<Set<string>> {
+		const key = groupId.toLowerCase();
+		const hit = this.#readersCache.get(key);
+		if (hit && Date.now() - hit.at < READERS_CACHE_MS) return hit.readers;
+		const readers = this.#onChainReaders(groupId);
+		this.#readersCache.set(key, { readers, at: Date.now() });
+		readers.catch(() => this.#readersCache.delete(key));
+		return readers;
+	}
+
 	async #onChainReaders(groupId: string): Promise<Set<string>> {
 		const reader = permissionTypeKey(messagingPermissionTypes(this.packageConfig.originalPackageId).MessagingReader);
 		const { members } = await this.#groupsClient.view.getMembers({ groupId, exhaustive: true });

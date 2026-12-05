@@ -218,6 +218,7 @@ export interface SubscribeParams {
 
 export interface SendMessageResult {
 	messageId: string;
+	message?: RelayerMessage;
 }
 
 export interface FetchMessagesResult {

@@ -98,6 +98,7 @@ interface WireGroupReceiptsResponse {
 
 interface WireCreateMessageResponse {
 	message_id: string;
+	message?: WireMessageResponse;
 }
 
 interface WireReadStateResponse {
@@ -391,7 +392,10 @@ export class HTTPRelayerTransport implements RelayerTransport {
 			},
 		);
 
-		return { messageId: response.message_id };
+		return {
+			messageId: response.message_id,
+			...(response.message ? { message: fromWireMessage(response.message) } : {}),
+		};
 	}
 
 	async fetchMessages(params: FetchMessagesParams): Promise<FetchMessagesResult> {

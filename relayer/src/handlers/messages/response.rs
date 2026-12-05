@@ -134,6 +134,17 @@ impl From<Message> for MessageResponse {
 #[derive(Debug, Serialize)]
 pub struct CreateMessageResponse {
     pub message_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<MessageResponse>,
+}
+
+impl CreateMessageResponse {
+    pub fn of(message: &crate::models::message::Message) -> Self {
+        Self {
+            message_id: message.id,
+            message: Some(message.clone().into()),
+        }
+    }
 }
 
 /// Response for GET /messages with pagination

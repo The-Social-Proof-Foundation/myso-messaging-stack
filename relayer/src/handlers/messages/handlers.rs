@@ -387,9 +387,7 @@ pub async fn create_message(
                     }
                     return Ok((
                         StatusCode::OK,
-                        Json(CreateMessageResponse {
-                            message_id: existing.id,
-                        }),
+                        Json(CreateMessageResponse::of(&existing)),
                     ));
                 }
             }
@@ -455,9 +453,7 @@ pub async fn create_message(
         let _ = state.sync_notifier.send(());
         return Ok((
             StatusCode::CREATED,
-            Json(CreateMessageResponse {
-                message_id: created.id,
-            }),
+            Json(CreateMessageResponse::of(&created)),
         ));
     }
 
@@ -525,9 +521,7 @@ pub async fn create_message(
         let _ = state.sync_notifier.send(());
         return Ok((
             StatusCode::CREATED,
-            Json(CreateMessageResponse {
-                message_id: created.id,
-            }),
+            Json(CreateMessageResponse::of(&created)),
         ));
     }
 
@@ -570,9 +564,7 @@ pub async fn create_message(
 
     Ok((
         StatusCode::CREATED,
-        Json(CreateMessageResponse {
-            message_id: created.id,
-        }),
+        Json(CreateMessageResponse::of(&created)),
     ))
 }
 
