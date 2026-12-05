@@ -233,6 +233,8 @@ function permissionTypeKey(typeName: string): string {
 	return [normalizeMySoAddress(address).slice(2), ...rest].join('::');
 }
 
+const MLS_SUBSCRIBE_CATCH_UP = 200;
+
 export class MySoMessagingStackClient<TApproveContext = void> {
 	#packageConfig: MySoMessagingStackPackageConfig;
 	#client: ClientWithCoreApi;
@@ -927,6 +929,7 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 	async *subscribe(options: SubscribeOptions<TApproveContext>): AsyncIterable<MessagingEvent> {
 		const { groupId, encryptionHistoryId } = this.derive.resolveGroupRef(options.groupRef);
 		const approveContext = this.#approveContextSpread(options);
+		let mlsAfter = options.afterOrder;
 
 		for await (const event of this.transport.subscribe({
 			signer: options.signer,
@@ -948,7 +951,13 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 						// Any new row (message, event, commit) advances the ordered MLS log.
 						try {
 							const fresh = await this.#mls!.sync(groupId);
-							for (const message of await this.#decryptUnwrapped(fresh, { groupId, encryptionHistoryId }, approveContext)) {
+							const floor = mlsAfter;
+							const rows =
+								floor === undefined
+									? fresh
+									: (await this.#mls!.rows(groupId, { limit: MLS_SUBSCRIBE_CATCH_UP })).filter((r) => r.order > floor);
+							for (const r of rows) mlsAfter = Math.max(mlsAfter ?? r.order, r.order);
+							for (const message of await this.#decryptUnwrapped(rows, { groupId, encryptionHistoryId }, approveContext)) {
 								yield { type: 'message', message };
 							}
 						} catch {

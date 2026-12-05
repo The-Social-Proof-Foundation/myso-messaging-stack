@@ -1,5 +1,5 @@
 diff --git a/dist/client.mjs b/dist/client.mjs
-index ae01c6e71c3ca5b96dddf516bea938f3a8df0780..b4e6aa8829e771207378e34a63a75f75b12243d9 100644
+index ae01c6e71c3ca5b96dddf516bea938f3a8df0780..4067d2ca9490bb7a18a1a86c268ee197327f97ec 100644
 --- a/dist/client.mjs
 +++ b/dist/client.mjs
 @@ -24,7 +24,11 @@ import { MySoMessagingStackTransactions } from "./transactions.mjs";
@@ -15,7 +15,27 @@ index ae01c6e71c3ca5b96dddf516bea938f3a8df0780..b4e6aa8829e771207378e34a63a75f75
  
  //#region src/client.ts
  /**
-@@ -902,6 +906,10 @@ var MySoMessagingStackClient = class {
+@@ -672,6 +676,7 @@ var MySoMessagingStackClient = class {
+ 	async *subscribe(options) {
+ 		const { groupId, encryptionHistoryId } = this.derive.resolveGroupRef(options.groupRef);
+ 		const approveContext = this.#approveContextSpread(options);
++		let mlsAfter = options.afterOrder;
+ 		for await (const event of this.transport.subscribe({
+ 			signer: options.signer,
+ 			groupId,
+@@ -690,7 +695,10 @@ var MySoMessagingStackClient = class {
+ 				if (mlsGroup) {
+ 					try {
+ 						const fresh = await this.#mls.sync(groupId);
+-						for (const message of await this.#decryptUnwrapped(fresh, {
++						const floor = mlsAfter;
++						const rows = floor === void 0 ? fresh : (await this.#mls.rows(groupId, { limit: 200 })).filter((r) => r.order > floor);
++						for (const r of rows) mlsAfter = Math.max(mlsAfter ?? r.order, r.order);
++						for (const message of await this.#decryptUnwrapped(rows, {
+ 							groupId,
+ 							encryptionHistoryId
+ 						}, approveContext)) yield {
+@@ -902,6 +910,10 @@ var MySoMessagingStackClient = class {
  	async #sendEnvelope(params) {
  		const { groupId, encryptionHistoryId } = params.groupIds;
  		const kind = relayerKindForEnvelope(params.envelope);
@@ -26,7 +46,7 @@ index ae01c6e71c3ca5b96dddf516bea938f3a8df0780..b4e6aa8829e771207378e34a63a75f75
  		const keyVersion = await this.view.getCurrentKeyVersion({ encryptionHistoryId });
  		const aad = buildMessageAad({
  			groupId,
-@@ -918,10 +926,10 @@ var MySoMessagingStackClient = class {
+@@ -918,10 +930,10 @@ var MySoMessagingStackClient = class {
  		});
  		let rowText = sealed.ciphertext;
  		let rowNonce = sealed.nonce;
@@ -39,7 +59,7 @@ index ae01c6e71c3ca5b96dddf516bea938f3a8df0780..b4e6aa8829e771207378e34a63a75f75
  				nonce: sealed.nonce,
  				keyVersion: sealed.keyVersion,
  				ciphertext: sealed.ciphertext
-@@ -1165,12 +1173,12 @@ var MySoMessagingStackClient = class {
+@@ -1165,12 +1177,12 @@ var MySoMessagingStackClient = class {
  	}
  	/** Lowercase wallets holding MessagingReader on-chain (the MLS membership rule's source of truth). */
  	async #onChainReaders(groupId) {
