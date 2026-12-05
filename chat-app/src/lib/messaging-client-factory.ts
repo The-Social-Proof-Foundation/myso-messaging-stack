@@ -4,7 +4,7 @@ import {
   FileStorageHttpStorageAdapter,
   RelayerArchiveRecoveryTransport,
 } from '@socialproof/myso-messaging-stack';
-import { ensureKemKeyPublished, kemPublicKeyLookup, loadOrCreateKemKey } from './kem-key';
+import { ensureKemKeyPublished, KemKeyMismatchError, kemPublicKeyLookup, loadOrCreateKemKey } from './kem-key';
 import type { Signer } from '@socialproof/myso/cryptography';
 import { relayerAuthSigner } from './relayer-identity';
 import {
@@ -214,6 +214,12 @@ export async function createFreshMessagingClient(
     },
   });
   kemLookup = kemPublicKeyLookup(client.messaging.kemKeyRegistry());
-  await ensureKemKeyPublished(client, signer, kemKey);
+  try {
+    await ensureKemKeyPublished(client, signer, kemKey);
+  } catch (err) {
+    // Chats locked to this key still open; only ones locked to the other key can't be read here.
+    if (!(err instanceof KemKeyMismatchError)) throw err;
+    console.error('[chat-app]', err.message);
+  }
   return client;
 }

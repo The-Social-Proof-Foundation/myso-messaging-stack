@@ -1,0 +1,359 @@
+/**
+ * The signed-in social account in this tab.
+ *
+ * Google/Apple (zkLogin) identifies the account; the recovery phrase does everything else. Once
+ * the phrase is unlocked, the phrase member signs every chain transaction and relayer request,
+ * wrapped as the account multisig, and the messaging ML-KEM key is derived from it. Until then
+ * the app shows the unlock step: messages can't be read without the phrase.
+ */
+
+import { generateMnemonic, validateMnemonic } from '@scure/bip39';
+import { wordlist } from '@scure/bip39/wordlists/english.js';
+import { decodeMySoPrivateKey } from '@socialproof/myso/cryptography';
+import { Ed25519Keypair } from '@socialproof/myso/keypairs/ed25519';
+import { toBase64, toHex } from '@socialproof/myso/utils';
+
+import { readMySocialAuthConfig } from '../mysocial-auth-config';
+import { getAuthSessionRaw, setAuthSessionRaw } from '../mysocial-auth-storage';
+import { deriveMessagingKemKey, type MessagingKemKey } from './messaging-kem';
+import {
+  accountMultisig,
+  clearStoredAccount,
+  isPhraseMember,
+  PHRASE_DERIVATION_PATH,
+  socialAccountPublicKey,
+  verifyAccountMembers,
+  writeStoredAccount,
+  type StoredAccount,
+} from './social-account';
+import {
+  clearDeviceMnemonic,
+  enrollDeviceMnemonic,
+  evaluatePasskeyPrf,
+  openVault,
+  readDeviceMnemonic,
+  sealMnemonicVault,
+  sha256Hex,
+  unwrapWek,
+  vaultFromServer,
+  vaultPossessionMessage,
+  WEK_INFO,
+  type EncryptedVault,
+} from './vault';
+
+export type ChatAccountStatus = 'none' | 'locked' | 'unlocked';
+
+export class AccountUnlockError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AccountUnlockError';
+  }
+}
+
+type AccountResponse = {
+  address: string;
+  kind: 'social' | 'phrase';
+  members: { zkLogin?: { iss: string; addressSeed: string }; phrasePublicKey: string };
+  session_access_token?: string;
+};
+
+let account: StoredAccount | null = null;
+let phrase: Ed25519Keypair | null = null;
+let signer: Ed25519Keypair | null = null;
+let kemKey: MessagingKemKey | null = null;
+const listeners = new Set<() => void>();
+
+function notify(): void {
+  listeners.forEach((listener) => listener());
+}
+
+export function subscribeChatAccount(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function chatAccountStatus(): ChatAccountStatus {
+  if (!account) return 'none';
+  return phrase ? 'unlocked' : 'locked';
+}
+
+/** The account address, once the account is loaded (locked or not). */
+export function chatAccountAddress(): string | null {
+  return account?.address ?? null;
+}
+
+/** The phrase member key, when unlocked. Signs raw bytes only where a plain Ed25519 signature is required. */
+export function chatAccountPhraseKey(): Ed25519Keypair | null {
+  return phrase;
+}
+
+/**
+ * The account as a signer: a view of the phrase key whose address is the account and whose
+ * signatures are the account multisig. Message content and relayer auth are both signed by it,
+ * so the relayer checks per-message signatures against the same phrase key it authenticated.
+ */
+export function chatAccountSigner(): Ed25519Keypair | null {
+  return signer;
+}
+
+/** The account's messaging ML-KEM-768 key (derived from the phrase), when unlocked. */
+export function chatAccountKemKey(): MessagingKemKey | null {
+  return kemKey;
+}
+
+export async function chatAccountTransactionSignature(bytes: Uint8Array): Promise<string> {
+  if (!signer) throw new AccountUnlockError('Unlock your account to sign.');
+  return (await signer.signTransaction(bytes)).signature;
+}
+
+export async function chatAccountPersonalMessageSignature(bytes: Uint8Array): Promise<string> {
+  if (!signer) throw new AccountUnlockError('Unlock your account to sign.');
+  return (await signer.signPersonalMessage(bytes)).signature;
+}
+
+/** The phrase key as `stored`'s multisig (see {@link chatAccountSigner}). */
+export function socialAccountSigner(stored: StoredAccount, key: Ed25519Keypair): Ed25519Keypair {
+  const multisig = accountMultisig(stored);
+  if (!multisig) throw new Error('Only social accounts can message.');
+  const address = stored.address.toLowerCase();
+  const wrap = (signature: string) => multisig.combinePartialSignatures([signature]);
+  const methods: Record<PropertyKey, unknown> = {
+    toMySoAddress: () => address,
+    getPublicKey: () => multisig,
+    signPersonalMessage: async (bytes: Uint8Array) => ({
+      bytes: toBase64(bytes),
+      signature: wrap((await key.signPersonalMessage(bytes)).signature),
+    }),
+    signTransaction: async (bytes: Uint8Array) => ({
+      bytes: toBase64(bytes),
+      signature: wrap((await key.signTransaction(bytes)).signature),
+    }),
+  };
+  return new Proxy(key, {
+    get(target, prop, receiver) {
+      if (prop in methods) return methods[prop];
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+function setUnlocked(stored: StoredAccount, key: Ed25519Keypair): void {
+  phrase = key;
+  signer = socialAccountSigner(stored, key);
+  kemKey = deriveMessagingKemKey(decodeMySoPrivateKey(key.getSecretKey()).secretKey);
+  notify();
+}
+
+function saltApi(): string {
+  const { config, error } = readMySocialAuthConfig();
+  if (!config) throw new Error(error || 'MySocial auth is not configured.');
+  return config.apiBaseUrl.replace(/\/$/, '');
+}
+
+function sessionAccessToken(): string {
+  const raw = getAuthSessionRaw();
+  if (raw) {
+    const session = JSON.parse(raw) as { session_access_token?: string; access_token?: string };
+    const token = session.session_access_token || session.access_token;
+    if (token) return token;
+  }
+  throw new AccountUnlockError('Sign in again to load your account.');
+}
+
+function sessionSubject(accessToken: string): string {
+  const payload = accessToken.split('.')[1] ?? '';
+  const padded = payload.replace(/-/g, '+').replace(/_/g, '/');
+  const json = JSON.parse(atob(padded.padEnd(padded.length + ((4 - (padded.length % 4)) % 4), '='))) as {
+    sub?: string;
+  };
+  if (!json.sub) throw new Error('Session token is missing a subject.');
+  return json.sub;
+}
+
+/** `iss:sub` session subject → issuer and subject, as the salt service normalizes them. */
+function sessionIssuerAndSub(accessToken: string): { iss: string; sub: string } {
+  const subject = sessionSubject(accessToken);
+  const split = subject.lastIndexOf(':');
+  if (split <= 0) throw new Error('A Google or Apple session is required.');
+  const iss = subject.slice(0, split);
+  return { iss: iss.startsWith('https://') ? iss : `https://${iss}`, sub: subject.slice(split + 1) };
+}
+
+function toStored(body: AccountResponse): StoredAccount {
+  return {
+    address: body.address.toLowerCase(),
+    kind: body.kind,
+    ...(body.members.zkLogin && { zkLogin: body.members.zkLogin }),
+    phrasePublicKey: body.members.phrasePublicKey.toLowerCase(),
+  };
+}
+
+/** Ed25519 SimpleSignature (base64) over UTF-8 `message`, as the salt service verifies. */
+async function simpleSignature(key: Ed25519Keypair, message: string): Promise<string> {
+  const signature = await key.sign(new TextEncoder().encode(message));
+  const publicKey = key.getPublicKey().toRawBytes();
+  const bytes = new Uint8Array(1 + signature.length + publicKey.length);
+  bytes.set(signature, 1);
+  bytes.set(publicKey, 1 + signature.length);
+  return toBase64(bytes);
+}
+
+function normalizeMnemonic(input: string): string {
+  return input.trim().toLowerCase().split(/\s+/).join(' ');
+}
+
+/** The rotated session token the salt service returns after account creation. */
+function adoptSessionToken(token: string | undefined): void {
+  const raw = getAuthSessionRaw();
+  if (!token || !raw) return;
+  const session = JSON.parse(raw) as Record<string, unknown>;
+  setAuthSessionRaw(JSON.stringify({ ...session, session_access_token: token }));
+}
+
+async function uploadVault(accessToken: string, stored: StoredAccount, mnemonic: string, key: Ed25519Keypair): Promise<void> {
+  const record = await sealMnemonicVault(stored.address, mnemonic, PHRASE_DERIVATION_PATH);
+  const headers = { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' };
+  const challenge = await fetch(`${saltApi()}/wallet-vault/challenge`, { method: 'POST', headers });
+  if (!challenge.ok) throw new Error('Could not start the vault upload.');
+  const { nonce } = (await challenge.json()) as { nonce?: string };
+  if (!nonce) throw new Error('Vault challenge was empty.');
+  const signature = await simpleSignature(
+    key,
+    vaultPossessionMessage(sessionSubject(accessToken), record.address, await sha256Hex(record.vault), nonce),
+  );
+  const put = await fetch(`${saltApi()}/wallet-vault`, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify({ ...record, nonce, signature }),
+  });
+  if (!put.ok) throw new Error('Could not store the encrypted account vault.');
+}
+
+/** First sign-in anywhere: make the phrase here and register the account, as the web app does. */
+async function createAccount(accessToken: string, addressSeed: string): Promise<void> {
+  const mnemonic = generateMnemonic(wordlist, 128);
+  const key = Ed25519Keypair.deriveKeypair(mnemonic, PHRASE_DERIVATION_PATH);
+  const phrasePublicKey = toHex(key.getPublicKey().toRawBytes());
+  const { iss, sub } = sessionIssuerAndSub(accessToken);
+
+  const challenge = await fetch(`${saltApi()}/account/challenge`, { method: 'POST' });
+  if (!challenge.ok) throw new Error('Could not start account creation.');
+  const { nonce } = (await challenge.json()) as { nonce?: string };
+  if (!nonce) throw new Error('Account challenge was empty.');
+  const created = await fetch(`${saltApi()}/account`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      addressSeed,
+      phrasePublicKey,
+      signature: await simpleSignature(key, `mysocial/account/v1\n${iss}\n${sub}\n${phrasePublicKey}\n${nonce}`),
+      nonce,
+    }),
+  });
+  if (!created.ok) throw new Error('Could not create your account.');
+  const body = (await created.json()) as AccountResponse;
+  const stored = toStored(body);
+  const expected = socialAccountPublicKey({ iss, addressSeed, phrasePublicKey }).toMySoAddress();
+  if (stored.address !== expected) throw new Error('The account address does not match its keys.');
+
+  // Keep the phrase before the vault upload: if the upload fails, the web app's repair retries it.
+  await enrollDeviceMnemonic(mnemonic);
+  writeStoredAccount(stored);
+  account = stored;
+  setUnlocked(stored, key);
+  adoptSessionToken(body.session_access_token);
+  await uploadVault(body.session_access_token ?? accessToken, stored, mnemonic, key);
+}
+
+/**
+ * Load the session's account (creating it on a first-ever sign-in) and unlock it from this
+ * browser's phrase copy when there is one. `addressSeed` is the zkLogin member's, used only to
+ * create a new account.
+ */
+export async function prepareChatAccount(addressSeed: string): Promise<ChatAccountStatus> {
+  const accessToken = sessionAccessToken();
+  const response = await fetch(`${saltApi()}/account`, { headers: { Authorization: `Bearer ${accessToken}` } });
+  if (response.status === 404) {
+    await createAccount(accessToken, addressSeed);
+    return chatAccountStatus();
+  }
+  if (!response.ok) throw new Error('Could not load your account.');
+  const stored = toStored((await response.json()) as AccountResponse);
+  if (stored.kind !== 'social' || !verifyAccountMembers(stored)) {
+    throw new Error("This account's keys don't match its address.");
+  }
+  writeStoredAccount(stored);
+  if (account?.address !== stored.address) {
+    phrase = null;
+    signer = null;
+    kemKey = null;
+  }
+  account = stored;
+  if (!phrase) {
+    const mnemonic = await readDeviceMnemonic().catch(() => null);
+    const key = mnemonic ? Ed25519Keypair.deriveKeypair(mnemonic, PHRASE_DERIVATION_PATH) : null;
+    if (key && isPhraseMember(stored, key)) {
+      setUnlocked(stored, key);
+      return 'unlocked';
+    }
+  }
+  notify();
+  return chatAccountStatus();
+}
+
+async function loadVault(): Promise<EncryptedVault | null> {
+  const response = await fetch(`${saltApi()}/wallet-vault`, {
+    headers: { Authorization: `Bearer ${sessionAccessToken()}` },
+  });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new AccountUnlockError('Could not load your account vault. Try again.');
+  return vaultFromServer((await response.json()) as Record<string, unknown>);
+}
+
+/** Whether the account vault has a passkey to unlock with. */
+export async function chatAccountHasPasskey(): Promise<boolean> {
+  const record = await loadVault().catch(() => null);
+  return Boolean(record?.credentialId && record.prfWrappedWek && record.prfSalt);
+}
+
+/** Unlock with the 12 words. Keeps a copy on this browser so the next visit unlocks itself. */
+export async function unlockChatAccountWithPhrase(input: string): Promise<void> {
+  if (!account) throw new AccountUnlockError('Sign in first.');
+  const mnemonic = normalizeMnemonic(input);
+  if (!validateMnemonic(mnemonic, wordlist)) {
+    throw new AccountUnlockError("This isn't a valid recovery phrase. Check the words and their order.");
+  }
+  const key = Ed25519Keypair.deriveKeypair(mnemonic, PHRASE_DERIVATION_PATH);
+  if (!isPhraseMember(account, key)) throw new AccountUnlockError("This phrase doesn't match your account.");
+  await enrollDeviceMnemonic(mnemonic);
+  setUnlocked(account, key);
+}
+
+/** Unlock with the account passkey: PRF → vault key → phrase. */
+export async function unlockChatAccountWithPasskey(): Promise<void> {
+  const record = await loadVault();
+  if (!record?.credentialId || !record.prfWrappedWek || !record.prfSalt) {
+    throw new AccountUnlockError('No passkey is saved for this account yet. Unlock with your recovery phrase.');
+  }
+  const prf = await evaluatePasskeyPrf(record.credentialId);
+  if (!prf) throw new AccountUnlockError('No mysocial.network passkey is available in this browser.');
+  const wek = await unwrapWek(record.prfWrappedWek, record.prfSalt, prf, WEK_INFO);
+  prf.fill(0);
+  const plain = await openVault(record, wek);
+  wek.fill(0);
+  await unlockChatAccountWithPhrase(plain.mnemonic);
+}
+
+/** Sign-out: forget the account and this browser's phrase copy. The server vault stays. */
+export async function clearChatAccount(): Promise<void> {
+  account = null;
+  phrase = null;
+  signer = null;
+  kemKey = null;
+  clearStoredAccount();
+  notify();
+  await clearDeviceMnemonic().catch(() => undefined);
+}

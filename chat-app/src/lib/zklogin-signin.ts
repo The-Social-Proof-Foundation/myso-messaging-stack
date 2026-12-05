@@ -34,6 +34,11 @@ import {
   type ZkLoginRestoreRecord,
 } from './zklogin/persist';
 import { zkLoginProverNetwork } from './zklogin/prover-network';
+import {
+  chatAccountAddress,
+  chatAccountPersonalMessageSignature,
+  chatAccountTransactionSignature,
+} from './account/account-session';
 
 const ACCOUNT_FLAG = 'mysocial_zklogin_account';
 const PENDING_KEY = 'mysocial_zklogin_pending';
@@ -193,9 +198,18 @@ export function zkLoginEphemeralKeypair(): Ed25519Keypair | null {
   return current?.ephemeral ?? null;
 }
 
-/** zk account that holds the MySo balance. Chain transactions must use this address. */
+/**
+ * The on-chain account of a Google/Apple sign-in: the social account (zkLogin + phrase multisig)
+ * once it is loaded, else the bare zkLogin address while sign-in is still finishing. Chain
+ * transactions, group membership and relayer auth all use it.
+ */
 export function zkLoginChainAddress(): string | null {
-  return current?.address ?? null;
+  return chatAccountAddress() ?? current?.address ?? null;
+}
+
+/** The zkLogin member's address seed, used to create the social account on a first sign-in. */
+export function zkLoginAddressSeed(): string | null {
+  return current?.addressSeed ?? null;
 }
 
 function persistSessionCache(): void {
@@ -308,8 +322,9 @@ async function requireActiveZkSession(): Promise<ZkSession> {
   return current;
 }
 
-/** Wrap an ephemeral signature so the chain accepts it as the zkLogin account. */
+/** Transaction signature as {@link zkLoginChainAddress}: the account multisig, signed by its phrase member. */
 export async function zkLoginChainSignature(txBytes: Uint8Array): Promise<string | null> {
+  if (chatAccountAddress()) return chatAccountTransactionSignature(txBytes);
   const session = await requireActiveZkSession();
   const signed = await session.ephemeral.signTransaction(txBytes);
   return getZkLoginSignature({
@@ -324,8 +339,9 @@ export async function zkLoginChainSignature(txBytes: Uint8Array): Promise<string
   });
 }
 
-/** Personal-message intent for owner authentication; never exports the ephemeral key. */
+/** Personal-message signature as {@link zkLoginChainAddress}; never exports the ephemeral key. */
 export async function zkLoginPersonalMessageSignature(bytes: Uint8Array): Promise<string | null> {
+  if (chatAccountAddress()) return chatAccountPersonalMessageSignature(bytes);
   const session = await requireActiveZkSession();
   const signed = await session.ephemeral.signPersonalMessage(bytes);
   return getZkLoginSignature({

@@ -7,6 +7,7 @@ import {
 import { useMySocialAuth } from '../contexts/MySocialAuthContext';
 import { AuthenticatedApp } from '../components/AuthenticatedApp';
 import { TxStatusOverlay } from '../components/TxStatusOverlay';
+import { UnlockAccountScreen } from '../components/UnlockAccountScreen';
 import { useSignInStatus } from '../hooks/useSignInStatus';
 import { clearLoginCelebration } from '../lib/mysocial-auth-storage';
 
@@ -24,6 +25,7 @@ export function HomePage() {
     loginCelebration,
     finishLoginCelebration,
     logout,
+    accountLocked,
   } = useMySocialAuth();
 
   const messagingClient = useMessagingClient();
@@ -35,6 +37,11 @@ export function HomePage() {
   const celebrateLogin = loginCelebration && !signInError && !messagingClientInitError;
   const signInStatus = useSignInStatus(connected && messagingReady);
   const signInDone = signInStatus.phase === 'success';
+
+  // The sign-in overlay would wait forever on a locked account: hand over to the unlock step.
+  useEffect(() => {
+    if (accountLocked && loginCelebration) finishLoginCelebration();
+  }, [accountLocked, loginCelebration, finishLoginCelebration]);
 
   useEffect(() => {
     if (!celebrateLogin || !signInDone) return;
@@ -52,6 +59,8 @@ export function HomePage() {
       </main>
     );
   }
+
+  if (accountLocked) return <UnlockAccountScreen />;
 
   if (celebrateLogin) {
     return (

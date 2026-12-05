@@ -3,7 +3,7 @@ import {
   type Signer,
 } from '@socialproof/myso/cryptography';
 import { fromBase64, toHex } from '@socialproof/myso/utils';
-import { ZKLOGIN_PUBLIC_KEY_HEX } from '@socialproof/myso-messaging-stack';
+import { MULTISIG_PUBLIC_KEY_HEX, ZKLOGIN_PUBLIC_KEY_HEX } from '@socialproof/myso-messaging-stack';
 import { relayerAuthSigner } from './relayer-identity';
 
 /**
@@ -88,7 +88,7 @@ async function signedReportBody(
   callerSigner: Signer,
   payload: Record<string, unknown>,
 ): Promise<{ bodyStr: string; headers: Record<string, string> }> {
-  // zkLogin: report as the zkLogin account the relayer knows as the group member.
+  // zkLogin / social account: report as the account the relayer knows as the group member.
   const signer = relayerAuthSigner(callerSigner);
   const body: Record<string, unknown> = {
     ...payload,
@@ -100,12 +100,12 @@ async function signedReportBody(
     new TextEncoder().encode(bodyStr),
   );
   const parsed = parseSerializedSignature(signature);
-  if (parsed.signatureScheme === 'ZkLogin') {
+  if (parsed.signatureScheme === 'ZkLogin' || parsed.signatureScheme === 'MultiSig') {
     return {
       bodyStr,
       headers: {
         'x-signature': toHex(fromBase64(signature)),
-        'x-public-key': ZKLOGIN_PUBLIC_KEY_HEX,
+        'x-public-key': parsed.signatureScheme === 'ZkLogin' ? ZKLOGIN_PUBLIC_KEY_HEX : MULTISIG_PUBLIC_KEY_HEX,
       },
     };
   }

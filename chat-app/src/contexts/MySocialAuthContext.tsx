@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react';
 import {
@@ -51,6 +52,16 @@ import {
 } from '../lib/auth-utils';
 import { clearSealedPreviews } from '../lib/sealed-preview-store';
 import { stopMls } from '../lib/mls/mls-runtime';
+import {
+  chatAccountAddress,
+  chatAccountSigner,
+  chatAccountStatus,
+  clearChatAccount,
+  prepareChatAccount,
+  subscribeChatAccount,
+  unlockChatAccountWithPasskey,
+  unlockChatAccountWithPhrase,
+} from '../lib/account/account-session';
 import { getStoredGroups } from '../lib/group-store';
 import {
   ZKLOGIN_PROOF_EXPIRED_EVENT,
@@ -61,6 +72,7 @@ import {
   sessionLooksLikeZkLogin,
   signInWithZkLogin,
   startZkLoginRedirect,
+  zkLoginAddressSeed,
   zkLoginEphemeralKeypair,
   zkLoginPending,
   zkLoginProofInFlight,
@@ -126,6 +138,10 @@ interface MySocialAuthContextValue {
   logout: () => Promise<void>;
   connectedAddress: string | undefined;
   retryKeypairDerivation: () => void;
+  /** Signed in with Google/Apple, but the recovery phrase isn't unlocked in this browser yet. */
+  accountLocked: boolean;
+  unlockAccountWithPasskey: () => Promise<void>;
+  unlockAccountWithPhrase: (phrase: string) => Promise<void>;
 }
 
 const MySocialAuthContext = createContext<MySocialAuthContextValue | null>(null);
@@ -141,7 +157,15 @@ export function MySocialAuthProvider({
     'https://salt.testnet.mysocial.network/salt';
 
   const [session, setSession] = useState<Session | null>(null);
-  const [keypair, setKeypair] = useState<Ed25519Keypair | null>(null);
+  // The sign-in key: the zkLogin ephemeral key, a dev signer or a salt-derived key. A zkLogin
+  // sign-in is exposed as its social account (below), never as the ephemeral key.
+  const [baseKeypair, setKeypair] = useState<Ed25519Keypair | null>(null);
+  const accountStatus = useSyncExternalStore(subscribeChatAccount, chatAccountStatus);
+  const [accountPreparing, setAccountPreparing] = useState(false);
+  const [accountError, setAccountError] = useState<string | null>(null);
+  const [accountNonce, setAccountNonce] = useState(0);
+  const isZkBase = Boolean(baseKeypair && baseKeypair === zkLoginEphemeralKeypair());
+  const keypair = isZkBase ? (accountStatus === 'unlocked' ? chatAccountSigner() : null) : baseKeypair;
   const [isUsingDevMessengerSigner, setIsUsingDevMessengerSigner] =
     useState(false);
   const [deriveKeyError, setDeriveKeyError] = useState<string | null>(null);
@@ -176,6 +200,7 @@ export function MySocialAuthProvider({
 
   const retryKeypairDerivation = useCallback(() => {
     setDeriveNonce((n) => n + 1);
+    setAccountNonce((n) => n + 1);
   }, []);
 
   useEffect(() => {
@@ -360,7 +385,8 @@ export function MySocialAuthProvider({
   const walletOnlyBlocked = Boolean(
     session && isTrueWalletOnlySession(session) && !devUnblockEnabled(),
   );
-  const connectedAddress = session?.user?.address;
+  // Profiles, groups and balances belong to the social account, not the bare zkLogin address.
+  const connectedAddress = session?.user?.address ? (chatAccountAddress() ?? session.user.address) : undefined;
 
   useEffect(() => {
     if (!auth) {
@@ -615,6 +641,30 @@ export function MySocialAuthProvider({
     };
   }, [auth, session, saltUrl, deriveNonce, signInError, finishLoginCelebration]);
 
+  // A Google/Apple sign-in signs as its social account: load it (or create it on a first-ever
+  // sign-in) and unlock it from this browser's phrase copy when there is one.
+  useEffect(() => {
+    if (!isZkBase) return;
+    const addressSeed = zkLoginAddressSeed();
+    if (!addressSeed) return;
+    let cancelled = false;
+    setAccountPreparing(true);
+    setAccountError(null);
+    void prepareChatAccount(addressSeed)
+      .catch((e: unknown) => {
+        if (!cancelled) setAccountError(e instanceof Error ? e.message : 'Could not load your account.');
+      })
+      .finally(() => {
+        if (!cancelled) setAccountPreparing(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isZkBase, baseKeypair, accountNonce]);
+
+  const unlockAccountWithPasskey = useCallback(() => unlockChatAccountWithPasskey(), []);
+  const unlockAccountWithPhrase = useCallback((phrase: string) => unlockChatAccountWithPhrase(phrase), []);
+
   const login = useCallback(() => {
     setSignInError(null);
     const a = authRef.current;
@@ -683,6 +733,8 @@ export function MySocialAuthProvider({
       // Clear OAuth session only. Keep IndexedDB zk proof for the next sign-in.
       removeAuthSession();
       clearZkLoginSessionMemory();
+      await clearChatAccount();
+      setAccountError(null);
       // Decrypted previews must not outlive the session (iOS parity: logout wipes the vault).
       void clearSealedPreviews();
       // MLS: leave every group, retire this device's KeyPackages, wipe its sealed state.
@@ -753,8 +805,8 @@ export function MySocialAuthProvider({
       keypair,
       isUsingDevMessengerSigner,
       walletOnlyBlocked,
-      deriveKeyError,
-      derivingKeypair,
+      deriveKeyError: deriveKeyError ?? accountError,
+      derivingKeypair: derivingKeypair || accountPreparing,
       configError,
       signInError,
       loginCelebration,
@@ -763,6 +815,9 @@ export function MySocialAuthProvider({
       logout,
       connectedAddress,
       retryKeypairDerivation,
+      accountLocked: isZkBase && accountStatus === 'locked' && !accountPreparing,
+      unlockAccountWithPasskey,
+      unlockAccountWithPhrase,
     }),
     [
       auth,
@@ -771,7 +826,9 @@ export function MySocialAuthProvider({
       isUsingDevMessengerSigner,
       walletOnlyBlocked,
       deriveKeyError,
+      accountError,
       derivingKeypair,
+      accountPreparing,
       configError,
       signInError,
       loginCelebration,
@@ -780,6 +837,10 @@ export function MySocialAuthProvider({
       logout,
       connectedAddress,
       retryKeypairDerivation,
+      isZkBase,
+      accountStatus,
+      unlockAccountWithPasskey,
+      unlockAccountWithPhrase,
     ],
   );
 
@@ -798,12 +859,9 @@ export function useMySocialAuth(): MySocialAuthContextValue {
   return ctx;
 }
 
-/** On-chain identity: zkLogin session address when present, otherwise the signer. */
+/** On-chain identity: the signer (a Google/Apple sign-in signs as its social account), else the session address. */
 export function useAuthenticatedAddress(): string | undefined {
   const { keypair, connectedAddress, derivingKeypair } = useMySocialAuth();
-  if (sessionLooksLikeZkLogin() && connectedAddress) return connectedAddress;
-  if (keypair && !derivingKeypair) {
-    return keypair.toMySoAddress();
-  }
+  if (keypair && !derivingKeypair) return keypair.toMySoAddress();
   return connectedAddress;
 }

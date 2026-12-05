@@ -26,6 +26,15 @@ export function formatCreateGroupError(err: unknown): string {
   }
 
   const message = err.message;
+
+  const missingKem = /No ML-KEM public key for (0x[0-9a-fA-F]+)/.exec(message);
+  if (missingKem) {
+    const addr = missingKem[1]!;
+    return (
+      `${addr.slice(0, 6)}…${addr.slice(-4)} hasn't set up secure messaging yet. ` +
+      'Ask them to open MySocial Messaging once, then try again.'
+    );
+  }
   const isLocalnet = import.meta.env.VITE_MYSO_NETWORK === 'localnet';
   const looksLikeMyDataFetchFailure =
     message === 'Failed to fetch' ||

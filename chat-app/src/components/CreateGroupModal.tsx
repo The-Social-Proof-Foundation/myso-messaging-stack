@@ -53,7 +53,6 @@ import {
 } from '../lib/recipient-picker';
 import { PaymentConfirmDialog } from './PaymentConfirmDialog';
 import { RecipientPickerRows } from './RecipientPickerRows';
-import { zkLoginChainAddress } from '../lib/zklogin-signin';
 
 interface CreateGroupModalProps {
   open: boolean;
@@ -89,7 +88,7 @@ export function CreateGroupModal({
   onClose,
   onGroupCreated,
 }: Readonly<CreateGroupModalProps>) {
-  const { signer, createFreshMessagingClient } = useRequiredMessagingClient();
+  const { client, signer, createFreshMessagingClient } = useRequiredMessagingClient();
   const graphqlClient = useGraphQLClient();
   const selfWallet = signer.toMySoAddress().toLowerCase();
 
@@ -103,6 +102,8 @@ export function CreateGroupModal({
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Each recipient needs a published ML-KEM key before they can be added (hybrid encryption).
+  const [kemStatus, setKemStatus] = useState<Record<string, 'checking' | 'ready' | 'missing'>>({});
 
   const [pendingPaidDm, setPendingPaidDm] = useState<PendingPaidDm | null>(null);
   const [payingDm, setPayingDm] = useState(false);
@@ -120,6 +121,7 @@ export function CreateGroupModal({
     setError(null);
     setPendingPaidDm(null);
     setPayError(null);
+    setKemStatus({});
     clearEitherBlockCache();
   }, []);
 
@@ -258,11 +260,30 @@ export function CreateGroupModal({
     setQuery('');
     setSearchResults([]);
     setError(null);
+    void checkKemKey(key);
+  }
+
+  async function checkKemKey(wallet: string) {
+    setKemStatus((prev) => ({ ...prev, [wallet]: 'checking' }));
+    let status: 'ready' | 'missing';
+    try {
+      const key = await client.messaging.kemKeyRegistry().publicKey(wallet);
+      status = key ? 'ready' : 'missing';
+    } catch (err) {
+      // A failed lookup shouldn't block the user; creation re-checks and reports any real problem.
+      console.warn('[chat-app] ML-KEM key lookup failed:', err);
+      status = 'ready';
+    }
+    setKemStatus((prev) => (wallet in prev ? { ...prev, [wallet]: status } : prev));
   }
 
   function removePeer(wallet: string) {
     const key = wallet.toLowerCase();
     setSelected((prev) => prev.filter((p) => p.wallet.toLowerCase() !== key));
+    setKemStatus((prev) => {
+      const { [key]: _removed, ...rest } = prev;
+      return rest;
+    });
   }
 
   async function resolveGroupName(addresses: string[]): Promise<string> {
@@ -358,13 +379,7 @@ export function CreateGroupModal({
           await client.messaging.view.memoryAccountIdForOwner({ owner: sender });
       }
 
-      // The relayer authenticates a zkLogin user as the zkLogin account, so that account is a
-      // member alongside the messaging key that creates the group.
-      const zkMember = zkLoginChainAddress()?.toLowerCase();
-      const chainMembers =
-        zkMember && zkMember !== sender.toLowerCase() && !initialMembers.includes(zkMember)
-          ? [...initialMembers, zkMember]
-          : initialMembers;
+      const chainMembers = initialMembers;
 
       // New groups are MLS (forward secrecy from message one). The `e2ee` flag is written in the
       // creating transaction itself, so the group never exists without it.
@@ -569,6 +584,8 @@ export function CreateGroupModal({
   if (!open) return null;
 
   const busy = loading || syncing || payingDm;
+  const missingKemPeers = selected.filter((p) => kemStatus[p.wallet.toLowerCase()] === 'missing');
+  const checkingKem = selected.some((p) => kemStatus[p.wallet.toLowerCase()] === 'checking');
   const emptyQuery = !query.trim();
   const listEmptyLabel = emptyQuery
     ? loadingFollowing
@@ -662,7 +679,16 @@ export function CreateGroupModal({
               {selected.map((peer) => (
                 <span
                   key={peer.wallet}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-secondary-100 px-2.5 py-1 text-xs font-medium text-secondary-800 dark:bg-secondary-700 dark:text-secondary-100"
+                  title={
+                    kemStatus[peer.wallet.toLowerCase()] === 'missing'
+                      ? `${peerCapsuleLabel(peer)} hasn't set up secure messaging yet`
+                      : undefined
+                  }
+                  className={
+                    kemStatus[peer.wallet.toLowerCase()] === 'missing'
+                      ? 'inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800 ring-1 ring-amber-400 dark:bg-amber-950 dark:text-amber-100'
+                      : 'inline-flex items-center gap-1.5 rounded-full bg-secondary-100 px-2.5 py-1 text-xs font-medium text-secondary-800 dark:bg-secondary-700 dark:text-secondary-100'
+                  }
                 >
                   {peer.photoURL ? (
                     <img
@@ -718,11 +744,20 @@ export function CreateGroupModal({
             )}
           </div>
 
+          {missingKemPeers.length > 0 && (
+            <p className="mb-3 text-sm text-amber-600 dark:text-amber-400">
+              {missingKemPeers.map(peerCapsuleLabel).join(', ')}{' '}
+              {missingKemPeers.length === 1 ? "hasn't" : "haven't"} set up secure messaging yet. Ask{' '}
+              {missingKemPeers.length === 1 ? 'them' : 'each of them'} to open MySocial Messaging once, then try
+              again, or remove them to continue.
+            </p>
+          )}
+
           {error && <p className="mb-3 text-sm text-danger-500">{error}</p>}
 
           <button
             type="submit"
-            disabled={busy || selected.length === 0}
+            disabled={busy || selected.length === 0 || checkingKem || missingKemPeers.length > 0}
             className="w-full rounded-lg bg-primary-500 px-4 py-2.5 text-sm font-medium text-white hover:bg-primary-600 disabled:opacity-50"
           >
             {syncing
