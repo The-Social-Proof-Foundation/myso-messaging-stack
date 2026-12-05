@@ -7,6 +7,7 @@ import { useOwnWalletProfile } from '../hooks/useOwnWalletProfile';
 import { getMySocialProfileUrl } from '../lib/wallet-profile';
 import { HoldSignOutButton } from './HoldSignOutButton';
 import { ReservationNavAvatar } from './ReservationNavAvatar';
+import { signOutWithBackupCheck } from '../lib/account/backup-guard';
 
 /**
  * One-off size bump for the header (opt-in, this component only): the nav
@@ -186,7 +187,7 @@ export function ProfileDropdown() {
                 progressBarClassName="bg-[var(--destructive-foreground)]"
                 onConfirm={() => {
                   setOpen(false);
-                  void logout();
+                  void signOutWithBackupCheck(() => void logout());
                 }}
               />
             </div>

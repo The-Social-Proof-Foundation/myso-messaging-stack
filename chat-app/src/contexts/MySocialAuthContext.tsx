@@ -57,7 +57,10 @@ import {
   chatAccountSigner,
   chatAccountStatus,
   clearChatAccount,
+  isChatPhraseSession,
   prepareChatAccount,
+  resumeChatPhraseSession,
+  signInChatAccountWithPasskey,
   subscribeChatAccount,
   unlockChatAccountWithPasskey,
   unlockChatAccountWithPhrase,
@@ -142,6 +145,7 @@ interface MySocialAuthContextValue {
   accountLocked: boolean;
   unlockAccountWithPasskey: () => Promise<void>;
   unlockAccountWithPhrase: (phrase: string, savePasskey?: boolean) => Promise<void>;
+  loginWithPasskey: () => Promise<void>;
 }
 
 const MySocialAuthContext = createContext<MySocialAuthContextValue | null>(null);
@@ -165,7 +169,9 @@ export function MySocialAuthProvider({
   const [accountError, setAccountError] = useState<string | null>(null);
   const [accountNonce, setAccountNonce] = useState(0);
   const isZkBase = Boolean(baseKeypair && baseKeypair === zkLoginEphemeralKeypair());
-  const keypair = isZkBase ? (accountStatus === 'unlocked' ? chatAccountSigner() : null) : baseKeypair;
+  const isPhraseSession = Boolean(session) && isChatPhraseSession();
+  const keypair =
+    isZkBase || isPhraseSession ? (accountStatus === 'unlocked' ? chatAccountSigner() : null) : baseKeypair;
   const [isUsingDevMessengerSigner, setIsUsingDevMessengerSigner] =
     useState(false);
   const [deriveKeyError, setDeriveKeyError] = useState<string | null>(null);
@@ -218,7 +224,7 @@ export function MySocialAuthProvider({
       let next = s;
       if (!next && !revoked) {
         const stored = readStoredAuthSession();
-        if (stored && zkLoginEphemeralKeypair()) next = stored;
+        if (stored && (zkLoginEphemeralKeypair() || isChatPhraseSession())) next = stored;
       }
       if (!next && revoked) {
         clearZkLoginSessionMemory();
@@ -399,6 +405,14 @@ export function MySocialAuthProvider({
 
     if (!session) {
       if (getAuthSessionRaw() && zkLoginEphemeralKeypair()) return;
+      setKeypair(null);
+      setIsUsingDevMessengerSigner(false);
+      setDeriveKeyError(null);
+      setDerivingKeypair(false);
+      return;
+    }
+
+    if (isChatPhraseSession()) {
       setKeypair(null);
       setIsUsingDevMessengerSigner(false);
       setDeriveKeyError(null);
@@ -662,6 +676,37 @@ export function MySocialAuthProvider({
     };
   }, [isZkBase, baseKeypair, accountNonce]);
 
+  useEffect(() => {
+    if (!isPhraseSession) return;
+    let cancelled = false;
+    setAccountPreparing(true);
+    setAccountError(null);
+    void resumeChatPhraseSession()
+      .catch((e: unknown) => {
+        if (!cancelled) setAccountError(e instanceof Error ? e.message : 'Could not load your account.');
+      })
+      .finally(() => {
+        if (!cancelled) setAccountPreparing(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isPhraseSession, accountNonce]);
+
+  const loginWithPasskey = useCallback(async () => {
+    setSignInError(null);
+    try {
+      await signInChatAccountWithPasskey();
+      const stored = readStoredAuthSession();
+      if (stored) {
+        hadSessionRef.current = true;
+        setSession(stored);
+      }
+    } catch (e) {
+      setSignInError(e instanceof Error ? e.message : 'Passkey sign-in failed.');
+    }
+  }, []);
+
   const unlockAccountWithPasskey = useCallback(() => unlockChatAccountWithPasskey(), []);
   const unlockAccountWithPhrase = useCallback(
     (phrase: string, savePasskey?: boolean) => unlockChatAccountWithPhrase(phrase, savePasskey),
@@ -818,9 +863,10 @@ export function MySocialAuthProvider({
       logout,
       connectedAddress,
       retryKeypairDerivation,
-      accountLocked: isZkBase && accountStatus === 'locked' && !accountPreparing,
+      accountLocked: (isZkBase || isPhraseSession) && accountStatus === 'locked' && !accountPreparing,
       unlockAccountWithPasskey,
       unlockAccountWithPhrase,
+      loginWithPasskey,
     }),
     [
       auth,
@@ -841,9 +887,11 @@ export function MySocialAuthProvider({
       connectedAddress,
       retryKeypairDerivation,
       isZkBase,
+      isPhraseSession,
       accountStatus,
       unlockAccountWithPasskey,
       unlockAccountWithPhrase,
+      loginWithPasskey,
     ],
   );
 

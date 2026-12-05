@@ -1,5 +1,6 @@
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { AppHeader } from './components/AppHeader';
+import { SecureAccountPrompt } from './components/SecureAccountPrompt';
 import { useMobileChatNav } from './contexts/MobileChatNavContext';
 import { AgentsPage } from './pages/AgentsPage';
 import { HomePage } from './pages/HomePage';
@@ -18,6 +19,7 @@ function App() {
         <Route path="/settings" element={<SettingsPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
+      <SecureAccountPrompt />
     </div>
   );
 }

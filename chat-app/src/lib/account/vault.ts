@@ -250,6 +250,29 @@ export async function enrollVaultPasskey(
   }
 }
 
+export async function discoverVaultPasskey(): Promise<{ credentialId: string; prfOutput: Uint8Array } | null> {
+  if (typeof PublicKeyCredential === 'undefined') return null;
+  const first = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(PRF_EVAL_LABEL)));
+  try {
+    const assertion = (await navigator.credentials.get({
+      publicKey: {
+        challenge: asBuffer(randomBytes(32)),
+        timeout: 60_000,
+        rpId: passkeyRpId(),
+        userVerification: 'required',
+        extensions: { prf: { eval: { first: asBuffer(first) } } } as AuthenticationExtensionsClientInputs,
+      },
+    })) as PublicKeyCredential | null;
+    if (!assertion) return null;
+    const results = assertion.getClientExtensionResults() as { prf?: { results?: { first?: ArrayBuffer } } };
+    const output = results.prf?.results?.first;
+    if (!output || output.byteLength === 0) return null;
+    return { credentialId: bytesToBase64(new Uint8Array(assertion.rawId)), prfOutput: new Uint8Array(output) };
+  } catch {
+    return null;
+  }
+}
+
 // --- This browser's phrase copy (AES key in IndexedDB, not extractable) ---
 
 const DB_NAME = 'mysocial-device-key';
