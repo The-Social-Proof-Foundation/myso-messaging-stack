@@ -5,7 +5,7 @@
 
 import { MlsGroupUnavailableError, MlsMembersUnverifiedError } from '@socialproof/myso-messaging-stack';
 
-import { mlsTabState } from './mls-runtime';
+import { isMlsEnabled, mlsTabState } from './mls-runtime';
 
 /** Copy for an MLS error, or `null` when `err` isn't one. */
 export function mlsErrorMessage(err: unknown): string | null {
@@ -27,6 +27,12 @@ export function mlsErrorMessage(err: unknown): string | null {
     default:
       return "End-to-end encryption couldn't start on this device. Reload to try again.";
   }
+}
+
+export function mlsDevicePending(err: unknown): boolean {
+  if (!(err instanceof MlsGroupUnavailableError) || err.reason !== 'no-device' || !isMlsEnabled()) return false;
+  const state = mlsTabState();
+  return state === 'off' || state === 'starting';
 }
 
 /** Retry `run` while it fails only because member devices are still being verified. */

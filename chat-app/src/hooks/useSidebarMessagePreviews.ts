@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useMessagingClient } from '../contexts/MessagingClientContext';
 import {
   useAuthenticatedAddress,
   useMySocialAuth,
 } from '../contexts/MySocialAuthContext';
 import type { StoredGroup } from '../lib/group-store';
+import { mlsDevicePending } from '../lib/mls/mls-errors';
+import { mlsTabState, onMlsTabState } from '../lib/mls/mls-runtime';
 import { scheduleInboxDeliveredAck } from '../lib/inbox-delivered-ack';
 import { getCachedThread } from '../lib/message-session-cache';
 import {
@@ -165,6 +167,7 @@ export function useSidebarMessagePreviews(
   latestOrders: Record<string, number>,
 ): Map<string, string> {
   const client = useMessagingClient();
+  const mlsReady = useSyncExternalStore(onMlsTabState, mlsTabState) === 'ready';
   const { keypair: signer } = useMySocialAuth();
   const address = useAuthenticatedAddress();
   const [version, setVersion] = useState(0);
@@ -274,6 +277,7 @@ export function useSidebarMessagePreviews(
               });
             }
           } catch (err) {
+            if (mlsDevicePending(err)) return;
             console.warn(
               `[sidebar] failed to load preview for ${group.groupId.slice(0, 10)}…`,
               err,
@@ -292,7 +296,7 @@ export function useSidebarMessagePreviews(
     };
     // groups identity via groupKey; latest via ordersKey
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, signer, groupKey, ordersKey, address]);
+  }, [client, signer, groupKey, ordersKey, address, mlsReady]);
 
   return useMemo(() => {
     ensureHydrated(address);

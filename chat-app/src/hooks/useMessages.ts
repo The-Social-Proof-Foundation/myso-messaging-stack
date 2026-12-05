@@ -51,7 +51,7 @@ import {
   isPaymentRequiredError,
   isTransientMyDataError,
 } from '../lib/format-relayer-error';
-import { mlsErrorMessage, withMlsVerificationRetry } from '../lib/mls/mls-errors';
+import { mlsDevicePending, mlsErrorMessage, withMlsVerificationRetry } from '../lib/mls/mls-errors';
 import { mlsTabState, onMlsTabState } from '../lib/mls/mls-runtime';
 import { isMessageRecoveryEnabled } from '../lib/messaging-client-factory';
 import { signAndExecuteTransactionAndWait } from '../lib/sign-and-wait';
@@ -956,19 +956,24 @@ export function useMessages(
         }
       } catch (err) {
         if (cancelled || uuidRef.current !== uuid) return;
+        if (mlsDevicePending(err)) {
+          waitingForDevice = true;
+          return;
+        }
         console.error('Failed to load messages:', err);
         setError(
           mlsErrorMessage(err) ??
             (err instanceof Error ? err.message : 'Failed to load messages.'),
         );
       } finally {
-        if (!cancelled && uuidRef.current === uuid) {
+        if (!cancelled && uuidRef.current === uuid && !waitingForDevice) {
           isLoadingInitialRef.current = false;
           setLoading(false);
         }
       }
     }
 
+    let waitingForDevice = false;
     void loadInitial();
 
     return () => {
