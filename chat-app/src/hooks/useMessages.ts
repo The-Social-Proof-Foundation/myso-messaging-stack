@@ -21,7 +21,6 @@ import {
 } from '@socialproof/myso-messaging-stack';
 import { useRequiredMessagingClient } from '../contexts/MessagingClientContext';
 import { usePageEngaged } from './usePageEngaged';
-import { usePageVisible } from './usePageVisible';
 import type {
   AttachmentFile,
   AttachmentHandle,
@@ -360,7 +359,6 @@ export function useMessages(
   const { client, signer } = useRequiredMessagingClient();
   const mlsReady = useSyncExternalStore(onMlsTabState, mlsTabState) === 'ready';
   const pageEngaged = usePageEngaged();
-  const pageVisible = usePageVisible();
 
   const recoveryEnabled = isMessageRecoveryEnabled();
   const [messages, setMessages] = useState<Message[]>([]);
@@ -1007,7 +1005,7 @@ export function useMessages(
   // ------------------------------------------------------------------
   useEffect(() => {
     // Don't subscribe while still loading initial messages or while tab-hidden.
-    if (loading || !pageVisible) return;
+    if (loading) return;
 
     const controller = new AbortController();
 
@@ -1099,7 +1097,6 @@ export function useMessages(
     client,
     signer,
     loading,
-    pageVisible,
     myAddress,
     resyncPresence,
     resyncReceipts,

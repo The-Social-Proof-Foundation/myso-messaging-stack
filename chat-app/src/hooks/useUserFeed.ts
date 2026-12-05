@@ -18,7 +18,6 @@ import { useEffect, useRef } from 'react';
 import { useMessagingClient } from '../contexts/MessagingClientContext';
 import { useMySocialAuth } from '../contexts/MySocialAuthContext';
 import type { StoredGroup } from '../lib/group-store';
-import { usePageVisible } from './usePageVisible';
 
 export interface UserFeedHandlers {
   /** A message landed in one of your groups (any group, any device). */
@@ -46,7 +45,6 @@ export function useUserFeed(
 ): void {
   const client = useMessagingClient();
   const { keypair: signer } = useMySocialAuth();
-  const pageVisible = usePageVisible();
 
   // Handlers live in a ref so changing identities never resubscribes.
   const handlersRef = useRef(handlers);
@@ -60,8 +58,7 @@ export function useUserFeed(
     .join(',');
 
   useEffect(() => {
-    // Hidden tab → abort sockets (no restart loop) so peer Online can go Offline.
-    if (!client || !signer || !pageVisible) return;
+    if (!client || !signer) return;
 
     const messagingClient = client;
     const messagingSigner = signer;
@@ -117,5 +114,5 @@ export function useUserFeed(
     return () => {
       controller.abort();
     };
-  }, [client, signer, groupIdsKey, pageVisible]);
+  }, [client, signer, groupIdsKey]);
 }
