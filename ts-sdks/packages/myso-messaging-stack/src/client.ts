@@ -1182,6 +1182,10 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 	}): Promise<{ messageId: string }> {
 		const { groupId, encryptionHistoryId } = params.groupIds;
 		const kind = relayerKindForEnvelope(params.envelope);
+		const senderSession = this.#senderMlsSession(groupId, params.senderAddress);
+		const readers = this.#e2eeFlag(groupId).then((flag) => (flag === 'mls1' ? this.#onChainReaders(groupId) : null));
+		senderSession.catch(() => {});
+		readers.catch(() => {});
 		const keyVersion = await this.view.getCurrentKeyVersion({ encryptionHistoryId });
 		const aad = buildMessageAad({ groupId, keyVersion, senderAddress: params.senderAddress });
 		const sealed = await this.encryption.encrypt({
@@ -1196,12 +1200,12 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 		// after enforcing the on-chain membership rule.
 		let rowText = sealed.ciphertext;
 		let rowNonce = sealed.nonce;
-		const sender = await this.#senderMlsSession(groupId, params.senderAddress);
+		const sender = await senderSession;
 		const mls = sender !== null;
 		if (sender) {
 			// Membership rule + encrypt atomically; pauses (MlsMembersUnverifiedError) rather than
 			// encrypt to a device it couldn't verify.
-			rowText = await sender.seal(groupId, await this.#onChainReaders(groupId), {
+			rowText = await sender.seal(groupId, (await readers) ?? (await this.#onChainReaders(groupId)), {
 				nonce: sealed.nonce,
 				keyVersion: sealed.keyVersion,
 				ciphertext: sealed.ciphertext,

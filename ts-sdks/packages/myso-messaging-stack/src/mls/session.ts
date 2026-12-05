@@ -180,6 +180,14 @@ export class MlsSession {
 		return run;
 	}
 
+	#backupQueue: Promise<unknown> = Promise.resolve();
+
+	#backupExclusive<T>(fn: () => Promise<T>): Promise<T> {
+		const run = this.#backupQueue.then(fn, fn);
+		this.#backupQueue = run.catch(() => {});
+		return run;
+	}
+
 	/** Restore this device, or create it: fresh MLS key, wallet-signed certificate, KeyPackages. */
 	static async open(options: MlsSessionOptions): Promise<MlsSession> {
 		const identity = options.identity ?? options.signer;
@@ -1106,7 +1114,7 @@ export class MlsSession {
 	 * device holds. Returns rows restored + backed up.
 	 */
 	enableBackup(prf: Uint8Array): Promise<{ restored: number; backedUp: number; keyId: string }> {
-		return this.#exclusive(async () => {
+		return this.#backupExclusive(async () => {
 			if (!this.#o.relayer.putBackupSegment) throw new Error('relayer has no backup support');
 			const key = await deriveBackupKey(prf, this.wallet);
 			await this.#o.store.setMeta('backup-key', JSON.stringify(key));
@@ -1118,7 +1126,7 @@ export class MlsSession {
 
 	/** Upload rows this device holds that aren't backed up yet (no-op when backup is off). */
 	backupNow(): Promise<number> {
-		return this.#exclusive(async () => {
+		return this.#backupExclusive(async () => {
 			const key = await this.backupKey();
 			return key ? this.#backupNow(key) : 0;
 		});
@@ -1126,7 +1134,7 @@ export class MlsSession {
 
 	/** Import every backed-up row (e.g. on a new device, after `enableBackup`). */
 	restoreBackup(): Promise<number> {
-		return this.#exclusive(async () => {
+		return this.#backupExclusive(async () => {
 			const key = await this.backupKey();
 			return key ? this.#restoreBackup(key) : 0;
 		});
@@ -1134,7 +1142,7 @@ export class MlsSession {
 
 	/** Turn backup off on this device; with `deleteRemote`, also delete the backup itself. */
 	disableBackup(options: { deleteRemote?: boolean } = {}): Promise<void> {
-		return this.#exclusive(async () => {
+		return this.#backupExclusive(async () => {
 			const key = await this.backupKey();
 			if (key && options.deleteRemote) await this.#o.relayer.deleteBackup?.(this.#id, key.keyId);
 			if (key) await this.#o.store.setMeta(`backup-cursor:${key.keyId}`, null);
