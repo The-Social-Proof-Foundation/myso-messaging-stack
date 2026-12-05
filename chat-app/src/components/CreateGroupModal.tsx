@@ -8,6 +8,7 @@ import {
 } from 'react';
 import { isE2eeV2ForNewGroups } from '../lib/messaging-client-factory';
 import { isMlsEnabled } from '../lib/mls/mls-runtime';
+import { HISTORY_SHARE_DAYS } from './admin/HistorySharingSection';
 import { X } from 'lucide-react';
 import { MYSO_CLOCK_OBJECT_ID } from '@socialproof/myso/utils';
 import { createPaidMessagingClient } from '@socialproof/myso-messaging-stack';
@@ -391,7 +392,7 @@ export function CreateGroupModal({
         initialMembers: chainMembers,
         // v2 / MLS groups keep their name encrypted on-chain (padded to a fixed length).
         encryptName: e2ee !== null,
-        groupData: e2ee ? { e2ee } : undefined,
+        groupData: e2ee === 'mls1' ? { e2ee, e2ee_history_days: String(HISTORY_SHARE_DAYS) } : e2ee ? { e2ee } : undefined,
       });
 
       await logCreateGroupTxInputs(
@@ -507,7 +508,7 @@ export function CreateGroupModal({
         uuid,
         creatorMemoryAccountId: resolvedMemoryAccountId ?? undefined,
         // New chats are MLS: flag written in the creating transaction.
-        groupData: isMlsEnabled() ? { e2ee: 'mls1' } : undefined,
+        groupData: isMlsEnabled() ? { e2ee: 'mls1', e2ee_history_days: String(HISTORY_SHARE_DAYS) } : undefined,
       });
 
       await logCreateGroupTxInputs(

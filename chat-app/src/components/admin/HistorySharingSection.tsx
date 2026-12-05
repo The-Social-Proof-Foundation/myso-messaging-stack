@@ -8,7 +8,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { useRequiredMessagingClient } from '../../contexts/MessagingClientContext';
 import { IosToggle } from '../IosToggle';
 
-const DEFAULT_DAYS = 7;
+export const HISTORY_SHARE_DAYS = 7;
 
 interface Props {
   groupId: string;
@@ -45,7 +45,7 @@ export function HistorySharingSection({ groupId, groupUuid, canEdit }: Readonly<
       setSaving(true);
       setError(null);
       try {
-        const next = enabled ? DEFAULT_DAYS : 0;
+        const next = enabled ? HISTORY_SHARE_DAYS : 0;
         await client.messaging.setHistorySharing({ signer, groupRef: { uuid: groupUuid }, days: next });
         setDays(next);
       } catch (err) {
@@ -68,7 +68,7 @@ export function HistorySharingSection({ groupId, groupUuid, canEdit }: Readonly<
         <div className="min-w-0">
           <p className="text-sm font-medium text-secondary-900 dark:text-secondary-100">Share recent history</p>
           <p className="text-xs text-secondary-500 dark:text-secondary-400">
-            New members see the last {DEFAULT_DAYS} days, marked as shared. Off: they only see messages
+            New members see the last {HISTORY_SHARE_DAYS} days, marked as shared. Off: they only see messages
             from when they join.
           </p>
         </div>
