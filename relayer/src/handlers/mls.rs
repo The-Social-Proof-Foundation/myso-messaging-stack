@@ -291,6 +291,45 @@ pub async fn put_group_info(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PostEpochKeyBody {
+    pub sender_address: String,
+    pub epoch: u64,
+    pub public_key: String,
+}
+
+pub async fn post_epoch_key(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(group_id): Path<String>,
+    Json(body): Json<PostEpochKeyBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if auth.authorized_group.as_deref() != Some(group_id.as_str()) {
+        return Err(ApiError::Forbidden("Not authorized for this group".into()));
+    }
+    let key = hex::decode(strip_hex_prefix(&body.public_key))
+        .ok()
+        .filter(|k| k.len() == 32)
+        .ok_or_else(|| ApiError::BadRequest("public_key must be 32 hex bytes".into()))?;
+    let current = state
+        .mls
+        .current_epoch(&group_id)
+        .await
+        .map_err(|e| ApiError::Internal(format!("mls epoch: {e}")))?;
+    if body.epoch != current {
+        return Err(ApiError::Conflict(format!(
+            "epoch {} is not the group's current epoch {current}",
+            body.epoch
+        )));
+    }
+    state
+        .mls
+        .put_epoch_key(&group_id, body.epoch, &key)
+        .await
+        .map_err(|e| ApiError::Internal(format!("mls epoch key: {e}")))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
 /// `GET /v1/groups/:group_id/mls/group-info` — only on-chain members (group auth) may fetch it;
 /// existing members still verify the joiner's certificate when they process its external commit.
 pub async fn get_group_info(

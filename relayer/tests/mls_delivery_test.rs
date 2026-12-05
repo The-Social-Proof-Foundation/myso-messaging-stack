@@ -96,6 +96,7 @@ fn app(members: &[&str]) -> Router {
         .route("/messages", get(get_messages).post(create_message))
         .route("/v1/groups/:group_id/mls/welcomes", post(mls::post_welcome))
         .route("/v1/groups/:group_id/mls/group-info", get(mls::get_group_info).post(mls::put_group_info))
+        .route("/v1/groups/:group_id/mls/epoch-key", post(mls::post_epoch_key))
         .layer(middleware::from_fn_with_state(auth.clone(), messaging_relayer::auth::auth_middleware))
         .with_state(state.clone());
     let wallet_routes = Router::new()
@@ -108,8 +109,29 @@ fn app(members: &[&str]) -> Router {
         .route("/v1/mls/key-packages/claim", post(mls::claim_key_packages))
         .route("/v1/mls/welcomes", get(mls::take_welcomes))
         .layer(middleware::from_fn_with_state(auth, wallet_auth_middleware))
-        .with_state(state);
-    Router::new().merge(group_routes).merge(wallet_routes)
+        .with_state(state.clone());
+    let public_routes = Router::new()
+        .route("/v1/messages/sealed", post(messaging_relayer::handlers::messages::sealed::create_sealed_message))
+        .with_state(state.clone());
+    Router::new().merge(group_routes).merge(wallet_routes).merge(public_routes)
+}
+
+async fn post_sealed(app: &Router, seed: &[u8], body: Value) -> (StatusCode, Value) {
+    use ed25519_dalek::Signer;
+    let key = ed25519_dalek::SigningKey::from_bytes(seed.try_into().unwrap());
+    let raw = serde_json::to_string(&body).unwrap();
+    let ts = chrono::Utc::now().timestamp();
+    let message = messaging_relayer::handlers::messages::sealed::sealed_signing_message(ts, GROUP, raw.as_bytes());
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/messages/sealed")
+        .header("content-type", "application/json")
+        .header("x-epoch-key", hex::encode(key.verifying_key().as_bytes()))
+        .header("x-epoch-signature", hex::encode(key.sign(message.as_bytes()).to_bytes()))
+        .header("x-timestamp", ts.to_string())
+        .body(Body::from(raw))
+        .unwrap();
+    send(app, request).await
 }
 
 async fn send(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
@@ -241,6 +263,61 @@ async fn two_devices_join_and_talk_through_the_relayer() {
     let bytes = hex::decode(row["encrypted_text"].as_str().unwrap()).unwrap();
     match bob_group.process(&bob_dev, &bytes).unwrap() {
         Processed::Application { plaintext, .. } => assert_eq!(plaintext, b"DEK-sealed envelope"),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn sealed_rows_hide_the_sender_behind_the_epoch_key() {
+    let alice = Wallet::new(7);
+    let bob = Wallet::new(9);
+    let carol = Wallet::new(11);
+    let app = app(&[&alice.address, &bob.address, &carol.address]);
+    let (alice_dev, _) = alice.device("alice-phone");
+    let (bob_dev, _) = bob.device("bob-phone");
+    let (carol_dev, _) = carol.device("carol-phone");
+    let mut alice_group = alice_dev.create_group(GROUP.as_bytes()).unwrap();
+    let (commit, welcome) = alice_group
+        .add_members(&alice_dev, &[bob_dev.key_package().unwrap(), carol_dev.key_package().unwrap()])
+        .unwrap();
+    assert_eq!(post_row(&app, &alice, "commit", &commit).await, StatusCode::CREATED);
+    let mut bob_group = bob_dev.join(&welcome).unwrap();
+
+    let seed = bob_group.export_secret(&bob_dev, "myso relay auth v1", 32).unwrap();
+    let public = ed25519_dalek::SigningKey::from_bytes(seed.as_slice().try_into().unwrap()).verifying_key();
+    let ct = bob_group.encrypt(&bob_dev, b"DEK-sealed envelope").unwrap();
+    let body = json!({
+        "group_id": GROUP, "encrypted_text": hex::encode(&ct),
+        "nonce": hex::encode([0u8; 12]), "key_version": 0, "kind": "message",
+    });
+    assert_eq!(post_sealed(&app, &seed, body.clone()).await.0, StatusCode::FORBIDDEN);
+
+    let (status, _) = post_signed(&app, &carol, &format!("/v1/groups/{GROUP}/mls/epoch-key"), json!({
+        "epoch": 0, "public_key": hex::encode(public.as_bytes()),
+    }))
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = post_signed(&app, &carol, &format!("/v1/groups/{GROUP}/mls/epoch-key"), json!({
+        "epoch": 1, "public_key": hex::encode(public.as_bytes()),
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    assert_eq!(post_sealed(&app, &[3u8; 32], body.clone()).await.0, StatusCode::FORBIDDEN);
+    let (status, created) = post_sealed(&app, &seed, body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(post_sealed(&app, &seed, body).await.0, StatusCode::OK);
+
+    let (_, page) = get_signed(&app, &alice, &format!("/messages?group_id={GROUP}&limit=10"), Some(GROUP)).await;
+    let row = page["messages"].as_array().unwrap().iter().find(|r| r["kind"] == "message").unwrap().clone();
+    assert_eq!(row["message_id"], created["message_id"]);
+    assert_eq!(row["sender_address"], "");
+    let bytes = hex::decode(row["encrypted_text"].as_str().unwrap()).unwrap();
+    match alice_group.process(&alice_dev, &bytes).unwrap() {
+        Processed::Application { plaintext, sender_identity } => {
+            assert_eq!(plaintext, b"DEK-sealed envelope");
+            assert!(String::from_utf8_lossy(&sender_identity).contains(&bob.address));
+        }
         other => panic!("unexpected {other:?}"),
     }
 }

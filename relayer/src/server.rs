@@ -309,6 +309,10 @@ pub fn build_router(app_state: AppState, auth_state: AuthState, config: &Config)
             post(crate::handlers::mls::post_welcome),
         )
         .route(
+            "/groups/:group_id/mls/epoch-key",
+            post(crate::handlers::mls::post_epoch_key),
+        )
+        .route(
             "/groups/:group_id/mls/group-info",
             get(crate::handlers::mls::get_group_info).post(crate::handlers::mls::put_group_info),
         )
@@ -402,6 +406,10 @@ pub fn build_router(app_state: AppState, auth_state: AuthState, config: &Config)
         .route(
             "/v1/push-previews/:preview_id",
             get(attachments::download_push_preview),
+        )
+        .route(
+            "/v1/messages/sealed",
+            post(crate::handlers::messages::sealed::create_sealed_message),
         )
         .route(
             "/v1/push/delivered",

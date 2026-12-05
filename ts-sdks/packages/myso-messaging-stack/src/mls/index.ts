@@ -34,7 +34,7 @@ export {
 export type { HostedMlsLeaseBackend } from './hosted-store.js';
 export { HttpMlsRelayer } from './relayer.js';
 export type { MlsRelayer } from './relayer.js';
-export { MemoryMlsStateStore, decodeInner, encodeInner } from './types.js';
+export { MemoryMlsStateStore, decodeInner, encodeInner, encodeSealedInner } from './types.js';
 export type {
 	MlsCertificateStatus,
 	MlsDeviceCertificate,

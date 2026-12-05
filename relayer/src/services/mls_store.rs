@@ -29,6 +29,7 @@ struct Mem {
     /// (wallet, key_id, seq, body, created_ms)
     backup: Vec<(String, String, i64, Vec<u8>, i64)>,
     backup_seq: i64,
+    epoch_keys: Vec<(String, u64, Vec<u8>)>,
 }
 
 /// Max bytes of one backup segment (clients cut bundles smaller than this).
@@ -150,6 +151,53 @@ impl MlsStore {
             return Ok(row.map(|r| r.get::<i64, _>("epoch") as u64).unwrap_or(0));
         }
         Ok(*self.mem.lock().unwrap().epochs.get(group_id).unwrap_or(&0))
+    }
+
+    pub async fn put_epoch_key(&self, group_id: &str, epoch: u64, public_key: &[u8]) -> R<()> {
+        if let Some(pool) = self.pool.get() {
+            sqlx::query(
+                "INSERT INTO mls_epoch_keys (group_id, epoch, public_key) VALUES ($1, $2, $3)
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(group_id)
+            .bind(epoch as i64)
+            .bind(public_key)
+            .execute(pool)
+            .await?;
+            sqlx::query("DELETE FROM mls_epoch_keys WHERE group_id = $1 AND epoch + 2 < $2")
+                .bind(group_id)
+                .bind(epoch as i64)
+                .execute(pool)
+                .await?;
+            return Ok(());
+        }
+        let mut mem = self.mem.lock().unwrap();
+        mem.epoch_keys.retain(|(g, e, _)| g != group_id || e + 2 >= epoch);
+        if !mem.epoch_keys.iter().any(|(g, e, k)| g == group_id && *e == epoch && k == public_key) {
+            mem.epoch_keys.push((group_id.to_string(), epoch, public_key.to_vec()));
+        }
+        Ok(())
+    }
+
+    pub async fn has_epoch_key(&self, group_id: &str, epoch: u64, public_key: &[u8]) -> R<bool> {
+        if let Some(pool) = self.pool.get() {
+            let row = sqlx::query(
+                "SELECT 1 FROM mls_epoch_keys WHERE group_id = $1 AND epoch = $2 AND public_key = $3",
+            )
+            .bind(group_id)
+            .bind(epoch as i64)
+            .bind(public_key)
+            .fetch_optional(pool)
+            .await?;
+            return Ok(row.is_some());
+        }
+        Ok(self
+            .mem
+            .lock()
+            .unwrap()
+            .epoch_keys
+            .iter()
+            .any(|(g, e, k)| g == group_id && *e == epoch && k == public_key))
     }
 
     /// Accept a commit made in `epoch` iff it is the group's current epoch (first one wins).

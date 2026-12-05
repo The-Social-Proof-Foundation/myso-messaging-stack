@@ -241,6 +241,9 @@ impl MlsGroup {
     pub fn encrypt(&self, device: Arc<MlsDevice>, plaintext: Vec<u8>) -> R<Vec<u8>> {
         Ok(self.0.lock().map_err(poisoned)?.encrypt(&device.0, &plaintext)?)
     }
+    pub fn export_secret(&self, device: Arc<MlsDevice>, label: String, length: u32) -> R<Vec<u8>> {
+        Ok(self.0.lock().map_err(poisoned)?.export_secret(&device.0, &label, length as usize)?)
+    }
     pub fn process(&self, device: Arc<MlsDevice>, message: Vec<u8>) -> R<MlsProcessed> {
         let p = |kind: &str| MlsProcessed { kind: kind.into(), plaintext: None, sender_identity: None, epoch: None };
         Ok(match self.0.lock().map_err(poisoned)?.process(&device.0, &message)? {

@@ -84,6 +84,7 @@ export interface MlsWasmGroup {
 	leave(device: MlsWasmDevice): Uint8Array;
 	commitPending(device: MlsWasmDevice): Uint8Array | undefined;
 	encrypt(device: MlsWasmDevice, plaintext: Uint8Array): Uint8Array;
+	exportSecret?(device: MlsWasmDevice, label: string, length: number): Uint8Array;
 	process(
 		device: MlsWasmDevice,
 		message: Uint8Array,
@@ -218,9 +219,48 @@ export function encodeInner(inner: { nonce: Uint8Array; keyVersion: bigint; ciph
 	return out;
 }
 
+export interface SealedSenderHeader {
+	s: string;
+	k: string;
+}
+
+export function encodeSealedInner(
+	inner: { nonce: Uint8Array; keyVersion: bigint; ciphertext: Uint8Array },
+	header: SealedSenderHeader,
+): Uint8Array {
+	const head = new TextEncoder().encode(JSON.stringify({ s: header.s, k: header.k }));
+	const body = encodeInner(inner);
+	const out = new Uint8Array(6 + head.length + body.length - 2);
+	out[0] = 0x4d;
+	out[1] = 0x02;
+	new DataView(out.buffer).setUint32(2, head.length, false);
+	out.set(head, 6);
+	out.set(body.subarray(2), 6 + head.length);
+	return out;
+}
+
 export function decodeInner(
 	bytes: Uint8Array,
-): { nonce: Uint8Array; keyVersion: bigint; ciphertext: Uint8Array } | null {
+): { nonce: Uint8Array; keyVersion: bigint; ciphertext: Uint8Array; header?: SealedSenderHeader } | null {
+	if (bytes.length >= 6 && bytes[0] === 0x4d && bytes[1] === 0x02) {
+		const length = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(2, false);
+		if (length > 1024 || bytes.length < 6 + length + 20 + 16) return null;
+		let header: SealedSenderHeader;
+		try {
+			const parsed = JSON.parse(new TextDecoder().decode(bytes.subarray(6, 6 + length))) as Partial<SealedSenderHeader>;
+			if (typeof parsed.s !== 'string' || typeof parsed.k !== 'string') return null;
+			header = { s: parsed.s, k: parsed.k };
+		} catch {
+			return null;
+		}
+		const rest = bytes.subarray(6 + length);
+		return {
+			nonce: rest.slice(0, 12),
+			keyVersion: new DataView(rest.buffer, rest.byteOffset, rest.byteLength).getBigUint64(12, false),
+			ciphertext: rest.slice(20),
+			header,
+		};
+	}
 	if (bytes.length < 22 + 16 || bytes[0] !== 0x4d || bytes[1] !== 0x01) return null;
 	return {
 		nonce: bytes.slice(2, 14),

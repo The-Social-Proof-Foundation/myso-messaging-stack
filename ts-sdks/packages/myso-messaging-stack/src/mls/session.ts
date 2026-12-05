@@ -29,6 +29,8 @@ import {
 	decodeRowsJson,
 	encodeInner,
 	encodeRowsJson,
+	encodeSealedInner,
+	type SealedSenderHeader,
 	type MlsDeviceCertificate,
 	type MlsMember,
 	type MlsStateStore,
@@ -52,6 +54,7 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
 const MAX_COMMIT_ATTEMPTS = 4;
 const SYNC_PAGE = 100;
 const LIVE_SYNC_TRUST_MS = 5 * 60_000;
+const RELAY_AUTH_LABEL = 'myso relay auth v1';
 /** Welcomes are polled at most this often per session (on demand, not on a timer). */
 const WELCOME_POLL_MS = 5_000;
 /** After a failed external join / resync, wait this long before trying that group again. */
@@ -712,16 +715,79 @@ export class MlsSession {
 		inner: { nonce: Uint8Array; keyVersion: bigint; ciphertext: Uint8Array },
 	): Promise<Uint8Array> {
 		return this.#exclusive(async () => {
-			const key = groupId.toLowerCase();
-			if (!(await this.#caughtUp(key))) await this.#sync(key); // apply pending commits first, so we check the real member list
-			if (this.#desynced.has(key)) throw new MlsGroupUnavailableError(key, 'not-joined');
-			await this.#reconcile(key, onChainReaders);
-			const group = this.#group(key);
-			if (!group?.isActive()) throw new Error(`not an MLS member of ${groupId}`);
+			const group = await this.#sealable(groupId, onChainReaders);
 			const out = group.encrypt(this.#device, encodeInner(inner));
 			await this.#persist();
 			return out;
 		});
+	}
+
+	sealAnonymous(
+		groupId: string,
+		onChainReaders: Set<string>,
+		inner: { nonce: Uint8Array; keyVersion: bigint; ciphertext: Uint8Array },
+		header: SealedSenderHeader,
+	): Promise<{ ciphertext: Uint8Array; epoch: bigint; seed: Uint8Array } | null> {
+		return this.#exclusive(async () => {
+			const group = await this.#sealable(groupId, onChainReaders);
+			const seed = this.#relaySeed(group);
+			if (!seed || !(await this.#announceEpoch(groupId.toLowerCase()))) return null;
+			const epoch = group.epoch();
+			const ciphertext = group.encrypt(this.#device, encodeSealedInner(inner, header));
+			await this.#persist();
+			return { ciphertext, epoch, seed };
+		});
+	}
+
+	postSealed(
+		groupId: string,
+		seed: Uint8Array,
+		row: { encryptedText: Uint8Array; nonce: Uint8Array; keyVersion: bigint; kind: string; notifyWallets?: string[] },
+	): Promise<{ messageId: string; message?: RelayerMessage }> {
+		if (!this.#o.relayer.postSealedRow) return Promise.reject(new Error('sealed rows unsupported'));
+		return this.#o.relayer.postSealedRow(groupId.toLowerCase(), seed, row);
+	}
+
+	async #sealable(groupId: string, onChainReaders: Set<string>): Promise<MlsWasmGroup> {
+		const key = groupId.toLowerCase();
+		if (!(await this.#caughtUp(key))) await this.#sync(key); // apply pending commits first, so we check the real member list
+		if (this.#desynced.has(key)) throw new MlsGroupUnavailableError(key, 'not-joined');
+		await this.#reconcile(key, onChainReaders);
+		const group = this.#group(key);
+		if (!group?.isActive()) throw new Error(`not an MLS member of ${groupId}`);
+		return group;
+	}
+
+	#announced = new Map<string, { epoch: bigint; done: Promise<boolean> }>();
+
+	#relaySeed(group: MlsWasmGroup): Uint8Array | null {
+		if (!group.exportSecret) return null;
+		try {
+			return group.exportSecret(this.#device, RELAY_AUTH_LABEL, 32);
+		} catch {
+			return null;
+		}
+	}
+
+	#announceEpoch(key: string): Promise<boolean> {
+		const group = this.#group(key);
+		const relayer = this.#o.relayer;
+		if (key === this.#selfId || !group?.isActive() || !relayer.postEpochKey) return Promise.resolve(false);
+		const epoch = group.epoch();
+		const known = this.#announced.get(key);
+		if (known?.epoch === epoch) return known.done;
+		const seed = this.#relaySeed(group);
+		if (!seed) return Promise.resolve(false);
+		const publicKey = Ed25519Keypair.fromSecretKey(seed).getPublicKey().toRawBytes();
+		const done: Promise<boolean> = relayer.postEpochKey(this.#id, key, epoch, publicKey).then(
+			() => true,
+			() => {
+				if (this.#announced.get(key)?.done === done) this.#announced.delete(key);
+				return false;
+			},
+		);
+		this.#announced.set(key, { epoch, done });
+		return done;
 	}
 
 	/** Seal a DEK-sealed inner row as an MLS application message. Prefer {@link seal}. */
@@ -802,6 +868,7 @@ export class MlsSession {
 				const mine = this.#myLeaf(group);
 				if (mine !== undefined && leaves.slice(0, 2).includes(mine)) await this.#publishGroupInfo(key);
 			}
+			void this.#announceEpoch(key);
 		}
 	}
 
@@ -918,6 +985,23 @@ export class MlsSession {
 			senderWallet = (JSON.parse(new TextDecoder().decode(processed.senderIdentity)) as MlsDeviceCertificate).wallet;
 		} catch {
 			// Non-certificate identity: never verified.
+		}
+		if (inner.header) {
+			const claimed = inner.header.s.toLowerCase();
+			return {
+				ok: true,
+				row: {
+					...row,
+					senderAddress: inner.header.s,
+					encryptedText: inner.ciphertext,
+					nonce: inner.nonce,
+					keyVersion: inner.keyVersion,
+					senderVerified:
+						senderWallet.toLowerCase() === claimed &&
+						inner.header.k === row.kind &&
+						(!row.senderAddress || row.senderAddress.toLowerCase() === claimed),
+				},
+			};
 		}
 		const senderVerified =
 			senderWallet.toLowerCase() === row.senderAddress.toLowerCase() && (await this.#o.verifyRow(row));

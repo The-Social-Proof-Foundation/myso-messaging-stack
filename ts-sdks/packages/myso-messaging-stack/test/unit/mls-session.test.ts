@@ -103,6 +103,42 @@ describe.skipIf(!wasm)('MlsSession (real WASM)', () => {
 		expect(alice.session.members(GROUP)).toHaveLength(2);
 	});
 
+	it('sends sealed rows that only members can attribute', async () => {
+		const relayer = new FakeRelayer(mls);
+		const alice = await open(relayer, Ed25519Keypair.generate(), 'alice-phone');
+		const bob = await open(relayer, Ed25519Keypair.generate(), 'bob-phone');
+		const carol = await open(relayer, Ed25519Keypair.generate(), 'carol-phone');
+		await alice.session.createGroup(GROUP, [bob.wallet, carol.wallet]);
+		await bob.session.acceptWelcomes();
+		await carol.session.acceptWelcomes();
+		const readers = new Set([alice.wallet, bob.wallet, carol.wallet]);
+
+		const sealed = await bob.session.sealAnonymous(GROUP, readers, inner('from bob'), { s: bob.wallet, k: 'message' });
+		expect(sealed).not.toBeNull();
+		await bob.session.postSealed(GROUP, sealed!.seed, {
+			encryptedText: sealed!.ciphertext, nonce: new Uint8Array(12), keyVersion: 2n, kind: 'message',
+		});
+		expect(relayer.rows.get(GROUP)!.at(-1)!.senderAddress).toBe('');
+		const got = await alice.session.sync(GROUP);
+		expect(got).toHaveLength(1);
+		expect(got[0]!.senderAddress).toBe(bob.wallet);
+		expect(got[0]!.senderVerified).toBe(true);
+		expect(new TextDecoder().decode(got[0]!.encryptedText)).toMatch(/^from bob/);
+
+		const forged = await carol.session.sealAnonymous(GROUP, readers, inner('not bob'), { s: bob.wallet, k: 'message' });
+		await carol.session.postSealed(GROUP, forged!.seed, {
+			encryptedText: forged!.ciphertext, nonce: new Uint8Array(12), keyVersion: 2n, kind: 'message',
+		});
+		const [spoof] = await alice.session.sync(GROUP);
+		expect(spoof!.senderVerified).toBe(false);
+
+		await expect(
+			bob.session.postSealed(GROUP, new Uint8Array(32).fill(5), {
+				encryptedText: sealed!.ciphertext, nonce: new Uint8Array(12), keyVersion: 2n, kind: 'message',
+			}),
+		).rejects.toThrow();
+	});
+
 	it('syncs history to a new own device and shares recent history with newcomers', async () => {
 		const relayer = new FakeRelayer(mls);
 		const shareWeek = async () => 7;

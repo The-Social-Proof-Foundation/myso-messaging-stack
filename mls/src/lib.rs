@@ -28,6 +28,8 @@ use openmls_rust_crypto::OpenMlsRustCrypto;
 /// signature as the previous suite. A welcome or group info that names any
 /// other suite is refused.
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519;
+const ACCEPTED_CIPHERSUITES: [Ciphersuite; 2] =
+    [CIPHERSUITE, Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519];
 
 #[derive(Debug, thiserror::Error)]
 pub enum MlsError {
@@ -236,6 +238,7 @@ impl Device {
     /// A fresh KeyPackage (what others need to add this device), TLS-serialized as an MlsMessage.
     pub fn key_package(&self) -> Result<Vec<u8>> {
         let bundle = KeyPackage::builder()
+            .leaf_node_capabilities(Self::capabilities())
             .build(CIPHERSUITE, &self.provider, &self.signer, self.credential.clone())
             .map_err(proto)?;
         MlsMessageOut::from(bundle.key_package().clone())
@@ -243,9 +246,14 @@ impl Device {
             .map_err(codec)
     }
 
+    fn capabilities() -> Capabilities {
+        Capabilities::new(None, Some(&ACCEPTED_CIPHERSUITES), None, None, None)
+    }
+
     fn group_config() -> MlsGroupCreateConfig {
         MlsGroupCreateConfig::builder()
             .ciphersuite(CIPHERSUITE)
+            .capabilities(Self::capabilities())
             // Ratchet tree travels in the Welcome, so joiners need no separate tree fetch.
             .use_ratchet_tree_extension(true)
             // Tolerate late messages from a few past epochs (offline catch-up).
@@ -282,7 +290,7 @@ impl Device {
         let MlsMessageBodyIn::GroupInfo(info) = message.extract() else {
             return Err(MlsError::UnexpectedMessage);
         };
-        if info.ciphersuite() != CIPHERSUITE {
+        if !ACCEPTED_CIPHERSUITES.contains(&info.ciphersuite()) {
             return Err(MlsError::Protocol(format!(
                 "refusing ciphersuite {:?}",
                 info.ciphersuite()
@@ -293,6 +301,7 @@ impl Device {
             .with_config(join)
             .build_group(&self.provider, info, self.credential.clone())
             .map_err(proto)?
+            .leaf_node_parameters(LeafNodeParameters::builder().with_capabilities(Self::capabilities()).build())
             .load_psks(self.provider.storage())
             .map_err(proto)?
             .build(self.provider.rand(), self.provider.crypto(), &self.signer, |_| true)
@@ -334,7 +343,7 @@ impl Device {
         let MlsMessageBodyIn::Welcome(welcome) = message.extract() else {
             return Err(MlsError::UnexpectedMessage);
         };
-        if welcome.ciphersuite() != CIPHERSUITE {
+        if !ACCEPTED_CIPHERSUITES.contains(&welcome.ciphersuite()) {
             return Err(MlsError::Protocol(format!(
                 "refusing ciphersuite {:?}",
                 welcome.ciphersuite()
@@ -687,6 +696,25 @@ mod tests {
         assert_eq!(inspect(&welcome).unwrap(), MessageInfo::Welcome);
         let app = g.encrypt(&alice, b"x").unwrap();
         assert_eq!(inspect(&app).unwrap(), MessageInfo::Application { group_id: b"group-x".to_vec(), epoch: 1 });
+    }
+
+    #[test]
+    fn members_share_the_epoch_exporter_and_it_changes_each_epoch() {
+        let alice = certified("0xa", "phone");
+        let bob = certified("0xb", "phone");
+        let carol = certified("0xc", "phone");
+        let mut ag = alice.create_group(b"g").unwrap();
+        let (_c, welcome) = ag
+            .add_members(&alice, &[bob.key_package().unwrap(), carol.key_package().unwrap()])
+            .unwrap();
+        let mut bg = bob.join(&welcome).unwrap();
+        let first = ag.export_secret(&alice, "myso relay auth v1", 32).unwrap();
+        assert_eq!(first, bg.export_secret(&bob, "myso relay auth v1", 32).unwrap());
+        let commit = ag.remove_leaves(&alice, &[2]).unwrap();
+        bg.process(&bob, &commit).unwrap();
+        let second = ag.export_secret(&alice, "myso relay auth v1", 32).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(second, bg.export_secret(&bob, "myso relay auth v1", 32).unwrap());
     }
 
     #[test]

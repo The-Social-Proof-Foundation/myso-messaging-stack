@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { Signer } from '@socialproof/myso/cryptography';
+import { Ed25519Keypair } from '@socialproof/myso/keypairs/ed25519';
+import { toHex } from '@socialproof/myso/utils';
 
 import type { MlsRelayer } from '../../../src/mls/relayer.js';
 import type { MlsDeviceCertificate, MlsWasmModule } from '../../../src/mls/types.js';
@@ -14,6 +16,7 @@ export class FakeRelayer implements MlsRelayer {
 	kps: { wallet: string; deviceId: string; keyPackage: Uint8Array; claimed: boolean }[] = [];
 	welcomes: { groupId: string; wallet: string; deviceId: string; welcome: Uint8Array }[] = [];
 	infos = new Map<string, Uint8Array>();
+	epochKeys = new Map<string, Set<string>>();
 	#order = 0;
 
 	constructor(private readonly mls: MlsWasmModule) {}
@@ -75,6 +78,24 @@ export class FakeRelayer implements MlsRelayer {
 		return true;
 	}
 	fetchFailures = 0;
+	async postEpochKey(_s: Signer, groupId: string, epoch: bigint, publicKey: Uint8Array) {
+		const id = `${groupId}:${epoch}`;
+		this.epochKeys.set(id, new Set([...(this.epochKeys.get(id) ?? []), toHex(publicKey)]));
+	}
+	async postSealedRow(
+		groupId: string,
+		seed: Uint8Array,
+		row: { encryptedText: Uint8Array; nonce: Uint8Array; keyVersion: bigint; kind: string },
+	) {
+		const info = JSON.parse(this.mls.mlsInspect(row.encryptedText)) as { kind: string; epoch?: number };
+		const key = toHex(Ed25519Keypair.fromSecretKey(seed).getPublicKey().toRawBytes());
+		if (!this.epochKeys.get(`${groupId}:${info.epoch}`)?.has(key)) {
+			throw Object.assign(new Error('epoch key not registered'), { status: 403 });
+		}
+		this.append(groupId, '', row.kind as RelayerMessage['kind'], row.encryptedText);
+		const rows = this.rows.get(groupId)!;
+		return { messageId: rows[rows.length - 1]!.messageId };
+	}
 	async fetchRows(_s: Signer, groupId: string, afterOrder: number, limit: number) {
 		if (this.fetchFailures > 0) {
 			this.fetchFailures--;

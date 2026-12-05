@@ -227,6 +227,10 @@ impl MlsGroup {
     pub fn encrypt(&mut self, device: &MlsDevice, plaintext: &[u8]) -> Result<Vec<u8>, JsError> {
         self.0.encrypt(&device.0, plaintext).map_err(js_err)
     }
+    #[wasm_bindgen(js_name = exportSecret)]
+    pub fn export_secret(&self, device: &MlsDevice, label: &str, length: usize) -> Result<Vec<u8>, JsError> {
+        self.0.export_secret(&device.0, label, length).map_err(js_err)
+    }
     pub fn process(&mut self, device: &MlsDevice, message: &[u8]) -> Result<MlsProcessed, JsError> {
         let p = |kind: &str| MlsProcessed { kind: kind.into(), plaintext: None, sender_identity: None, epoch: None };
         Ok(match self.0.process(&device.0, message).map_err(js_err)? {

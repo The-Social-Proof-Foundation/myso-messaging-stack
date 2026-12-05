@@ -1,7 +1,9 @@
 // Copyright (c) The Social Proof Foundation, LLC.
 // SPDX-License-Identifier: Apache-2.0
 
+import { sha256 } from '@noble/hashes/sha2.js';
 import type { Signer } from '@socialproof/myso/cryptography';
+import { Ed25519Keypair } from '@socialproof/myso/keypairs/ed25519';
 import { fromHex, toHex } from '@socialproof/myso/utils';
 
 import {
@@ -12,6 +14,8 @@ import {
 } from '../relayer/auth-headers.js';
 import type { RelayerTransport } from '../relayer/transport.js';
 import { RelayerTransportError, type RelayerMessage } from '../relayer/types.js';
+
+import { fromWireMessage, type WireMessageResponse } from '../relayer/wire.js';
 import { signMessageContent } from '../verification.js';
 import type { MlsDeviceCertificate } from './types.js';
 
@@ -39,6 +43,12 @@ export interface MlsRelayer {
 	putBackupSegment?(signer: Signer, keyId: string, body: Uint8Array): Promise<number>;
 	listBackupSegments?(signer: Signer, keyId: string, after: number, limit: number): Promise<{ seq: number; body: Uint8Array }[]>;
 	deleteBackup?(signer: Signer, keyId: string): Promise<void>;
+	postEpochKey?(signer: Signer, groupId: string, epoch: bigint, publicKey: Uint8Array): Promise<void>;
+	postSealedRow?(
+		groupId: string,
+		seed: Uint8Array,
+		row: { encryptedText: Uint8Array; nonce: Uint8Array; keyVersion: bigint; kind: string; notifyWallets?: string[] },
+	): Promise<{ messageId: string; message?: RelayerMessage }>;
 }
 
 /** HTTP implementation: `/v1/mls/*` via fetch, log rows via the existing relayer transport. */
@@ -233,6 +243,52 @@ export class HttpMlsRelayer implements MlsRelayer {
 			'x-sender-address': sender,
 			'x-timestamp': String(timestamp),
 		});
+	}
+
+	async postEpochKey(signer: Signer, groupId: string, epoch: bigint, publicKey: Uint8Array) {
+		await this.#signedPost(signer, `/v1/groups/${groupId}/mls/epoch-key`, {
+			group_id: groupId,
+			epoch: Number(epoch),
+			public_key: toHex(publicKey),
+		});
+	}
+
+	async postSealedRow(
+		groupId: string,
+		seed: Uint8Array,
+		row: { encryptedText: Uint8Array; nonce: Uint8Array; keyVersion: bigint; kind: string; notifyWallets?: string[] },
+	) {
+		const key = Ed25519Keypair.fromSecretKey(seed);
+		const body = JSON.stringify({
+			group_id: groupId,
+			encrypted_text: toHex(row.encryptedText),
+			nonce: toHex(row.nonce),
+			key_version: Number(row.keyVersion),
+			kind: row.kind,
+			...(row.notifyWallets?.length ? { notify_wallets: row.notifyWallets } : {}),
+		});
+		const timestamp = Math.floor(Date.now() / 1000);
+		const digest = toHex(sha256(new TextEncoder().encode(body)));
+		const signature = await key.sign(new TextEncoder().encode(`sealed:v1:${timestamp}:${groupId}:${digest}`));
+		const response = await this.#fetch(`${this.#url}/v1/messages/sealed`, {
+			method: 'POST',
+			headers: {
+				'content-type': 'application/json',
+				'x-epoch-key': toHex(key.getPublicKey().toRawBytes()),
+				'x-epoch-signature': toHex(signature),
+				'x-timestamp': String(timestamp),
+			},
+			body,
+		});
+		if (!response.ok) {
+			const text = await response.text().catch(() => '');
+			throw new RelayerTransportError(`POST /v1/messages/sealed failed (${response.status}): ${text}`, response.status);
+		}
+		const result = (await response.json()) as { message_id: string; message?: WireMessageResponse };
+		return {
+			messageId: result.message_id,
+			...(result.message ? { message: fromWireMessage(result.message) } : {}),
+		};
 	}
 
 	async fetchRows(signer: Signer, groupId: string, afterOrder: number, limit: number) {

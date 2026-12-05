@@ -66,6 +66,7 @@ import type {
 	RelayerMessage,
 	RelayerUserEvent,
 } from './relayer/types.js';
+import { RelayerTransportError } from './relayer/types.js';
 import {
 	normalizeSharedPostAddress,
 	signMessageContent,
@@ -234,6 +235,7 @@ function permissionTypeKey(typeName: string): string {
 }
 
 const MLS_SUBSCRIBE_CATCH_UP = 200;
+const SEALED_SENDER_MIN_MEMBERS = 3;
 const READERS_CACHE_MS = 60_000;
 
 export class MySoMessagingStackClient<TApproveContext = void> {
@@ -1221,14 +1223,51 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 		const sender = await senderSession;
 		const mls = sender !== null;
 		if (sender) {
-			// Membership rule + encrypt atomically; pauses (MlsMembersUnverifiedError) rather than
-			// encrypt to a device it couldn't verify.
-			rowText = await sender.seal(groupId, (await readers) ?? (await this.#onChainReaders(groupId)), {
-				nonce: sealed.nonce,
-				keyVersion: sealed.keyVersion,
-				ciphertext: sealed.ciphertext,
-			});
+			const inner = { nonce: sealed.nonce, keyVersion: sealed.keyVersion, ciphertext: sealed.ciphertext };
+			const memberSet = (await readers) ?? (await this.#onChainReaders(groupId));
 			rowNonce = globalThis.crypto.getRandomValues(new Uint8Array(12));
+			const anonymous =
+				(kind === 'message' || kind === 'event') &&
+				!params.attribution &&
+				!params.sharedPostAddress &&
+				!params.transferDigest &&
+				!params.paymentMetadata &&
+				memberSet.size >= SEALED_SENDER_MIN_MEMBERS &&
+				!this.#sealedUnsupported
+					? await sender.sealAnonymous(groupId, memberSet, inner, { s: params.senderAddress, k: kind })
+					: null;
+			if (anonymous) {
+				try {
+					const result = await sender.postSealed(groupId, anonymous.seed, {
+						encryptedText: anonymous.ciphertext,
+						nonce: rowNonce,
+						keyVersion: sealed.keyVersion,
+						kind,
+						notifyWallets: params.notifyWallets,
+					});
+					const stored =
+						result.message ??
+						(await this.transport.fetchMessage({ signer: params.signer, messageId: result.messageId, groupId }));
+					await (this.#mls ?? sender).storeOwn(groupId, {
+						...stored,
+						senderAddress: params.senderAddress,
+						encryptedText: sealed.ciphertext,
+						nonce: sealed.nonce,
+						keyVersion: sealed.keyVersion,
+						senderVerified: true,
+					});
+					return { messageId: result.messageId };
+				} catch (error) {
+					const status = error instanceof RelayerTransportError ? error.status : undefined;
+					if (status === 404 || status === 405) this.#sealedUnsupported = true;
+					else if (status !== 403 && status !== 409) throw error;
+				}
+				rowText = anonymous.ciphertext;
+			} else {
+				// Membership rule + encrypt atomically; pauses (MlsMembersUnverifiedError) rather than
+				// encrypt to a device it couldn't verify.
+				rowText = await sender.seal(groupId, memberSet, inner);
+			}
 		}
 		const signatureVersion: 1 | 2 = params.attribution ? 2 : 1;
 		const messageSignature = await signMessageContent(params.signer, {
@@ -1527,6 +1566,7 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 
 	/** Lowercase wallets holding MessagingReader on-chain (the MLS membership rule's source of truth). */
 	#readersCache = new Map<string, { readers: Promise<Set<string>>; at: number }>();
+	#sealedUnsupported = false;
 
 	#cachedReaders(groupId: string): Promise<Set<string>> {
 		const key = groupId.toLowerCase();

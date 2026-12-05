@@ -4,6 +4,7 @@ pub mod paging;
 pub mod payments;
 pub mod request;
 pub mod response;
+pub mod sealed;
 
 #[allow(unused_imports)]
 pub use error::ApiError;
