@@ -141,7 +141,7 @@ interface MySocialAuthContextValue {
   /** Signed in with Google/Apple, but the recovery phrase isn't unlocked in this browser yet. */
   accountLocked: boolean;
   unlockAccountWithPasskey: () => Promise<void>;
-  unlockAccountWithPhrase: (phrase: string) => Promise<void>;
+  unlockAccountWithPhrase: (phrase: string, savePasskey?: boolean) => Promise<void>;
 }
 
 const MySocialAuthContext = createContext<MySocialAuthContextValue | null>(null);
@@ -663,7 +663,10 @@ export function MySocialAuthProvider({
   }, [isZkBase, baseKeypair, accountNonce]);
 
   const unlockAccountWithPasskey = useCallback(() => unlockChatAccountWithPasskey(), []);
-  const unlockAccountWithPhrase = useCallback((phrase: string) => unlockChatAccountWithPhrase(phrase), []);
+  const unlockAccountWithPhrase = useCallback(
+    (phrase: string, savePasskey?: boolean) => unlockChatAccountWithPhrase(phrase, savePasskey),
+    [],
+  );
 
   const login = useCallback(() => {
     setSignInError(null);

@@ -29,14 +29,18 @@ import {
 import {
   clearDeviceMnemonic,
   enrollDeviceMnemonic,
+  enrollVaultPasskey,
   evaluatePasskeyPrf,
+  MNEMONIC_RECOVERY_INFO,
   openVault,
   readDeviceMnemonic,
+  recoveryIkmForMnemonic,
   sealMnemonicVault,
   sha256Hex,
   unwrapWek,
   vaultFromServer,
   vaultPossessionMessage,
+  withPasskeyWrap,
   WEK_INFO,
   type EncryptedVault,
 } from './vault';
@@ -214,7 +218,10 @@ function adoptSessionToken(token: string | undefined): void {
 }
 
 async function uploadVault(accessToken: string, stored: StoredAccount, mnemonic: string, key: Ed25519Keypair): Promise<void> {
-  const record = await sealMnemonicVault(stored.address, mnemonic, PHRASE_DERIVATION_PATH);
+  await putVault(accessToken, await sealMnemonicVault(stored.address, mnemonic, PHRASE_DERIVATION_PATH), key);
+}
+
+async function putVault(accessToken: string, record: EncryptedVault, key: Ed25519Keypair): Promise<void> {
   const headers = { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' };
   const challenge = await fetch(`${saltApi()}/wallet-vault/challenge`, { method: 'POST', headers });
   if (!challenge.ok) throw new Error('Could not start the vault upload.');
@@ -319,17 +326,57 @@ export async function chatAccountHasPasskey(): Promise<boolean> {
   return Boolean(record?.credentialId && record.prfWrappedWek && record.prfSalt);
 }
 
-/** Unlock with the 12 words. Keeps a copy on this browser so the next visit unlocks itself. */
-export async function unlockChatAccountWithPhrase(input: string): Promise<void> {
-  if (!account) throw new AccountUnlockError('Sign in first.');
+/** Save a new passkey wrap of the vault (making the vault first when the account has none). */
+async function savePasskeyToVault(
+  stored: StoredAccount,
+  mnemonic: string,
+  key: Ed25519Keypair,
+  passkey: { credentialId: string; prfOutput: Uint8Array },
+): Promise<void> {
+  const accessToken = sessionAccessToken();
+  const existing = await loadVault();
+  const record =
+    existing && existing.address.toLowerCase() === stored.address
+      ? existing
+      : await sealMnemonicVault(stored.address, mnemonic, PHRASE_DERIVATION_PATH);
+  const wek = await unwrapWek(
+    record.recoveryWrappedWek,
+    record.recoveryKdfSalt,
+    recoveryIkmForMnemonic(mnemonic),
+    MNEMONIC_RECOVERY_INFO,
+  );
+  try {
+    if ((await openVault(record, wek)).mnemonic !== mnemonic) throw new Error('The vault holds a different phrase.');
+    await putVault(accessToken, await withPasskeyWrap(record, wek, passkey.prfOutput, passkey.credentialId), key);
+  } finally {
+    wek.fill(0);
+  }
+}
+
+/**
+ * Unlock with the 12 words. Keeps a copy on this browser so the next visit unlocks itself.
+ * With `savePasskey`, also creates a passkey for the account so other browsers unlock with it.
+ */
+export async function unlockChatAccountWithPhrase(input: string, savePasskey = false): Promise<void> {
+  const stored = account;
+  if (!stored) throw new AccountUnlockError('Sign in first.');
   const mnemonic = normalizeMnemonic(input);
   if (!validateMnemonic(mnemonic, wordlist)) {
     throw new AccountUnlockError("This isn't a valid recovery phrase. Check the words and their order.");
   }
   const key = Ed25519Keypair.deriveKeypair(mnemonic, PHRASE_DERIVATION_PATH);
-  if (!isPhraseMember(account, key)) throw new AccountUnlockError("This phrase doesn't match your account.");
+  if (!isPhraseMember(stored, key)) throw new AccountUnlockError("This phrase doesn't match your account.");
+  if (savePasskey) {
+    const passkey = await enrollVaultPasskey(stored.address);
+    if (passkey) {
+      await savePasskeyToVault(stored, mnemonic, key, passkey).catch((err) => {
+        console.warn('[account] passkey save failed', err);
+      });
+      passkey.prfOutput.fill(0);
+    }
+  }
   await enrollDeviceMnemonic(mnemonic);
-  setUnlocked(account, key);
+  setUnlocked(stored, key);
 }
 
 /** Unlock with the account passkey: PRF → vault key → phrase. */

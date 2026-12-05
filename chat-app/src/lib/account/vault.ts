@@ -115,7 +115,7 @@ export async function sha256Hex(value: string): Promise<string> {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-/** A vault holding `mnemonic`, wrapped by the phrase only (a passkey is added from the web app). */
+/** A vault holding `mnemonic`, wrapped by the phrase only. */
 export async function sealMnemonicVault(address: string, mnemonic: string, derivationPath: string): Promise<EncryptedVault> {
   const wek = randomBytes(32);
   const plaintext: VaultPlaintext = { kind: 'mnemonic', mnemonic, derivationPath };
@@ -164,7 +164,7 @@ export function vaultFromServer(body: Record<string, unknown>): EncryptedVault |
   };
 }
 
-// --- Passkey PRF (unlock only; passkeys are enrolled from the web app) ---
+// --- Passkey PRF ---
 
 /** `mysocial.network` on every *.mysocial.network host, so the web app's passkey works here. */
 export function passkeyRpId(): string {
@@ -192,6 +192,59 @@ export async function evaluatePasskeyPrf(credentialId: string): Promise<Uint8Arr
     const results = assertion?.getClientExtensionResults() as { prf?: { results?: { first?: ArrayBuffer } } } | undefined;
     const output = results?.prf?.results?.first;
     return output && output.byteLength > 0 ? new Uint8Array(output) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Add a passkey wrap to an existing vault without changing the encrypted contents. */
+export async function withPasskeyWrap(
+  record: EncryptedVault,
+  wek: Uint8Array,
+  prfOutput: Uint8Array,
+  credentialId: string,
+): Promise<EncryptedVault> {
+  const prf = await wrapWek(wek, prfOutput, WEK_INFO);
+  return { ...record, credentialId, prfSalt: prf.salt, prfWrappedWek: prf.wrapped, passkeyRpId: passkeyRpId() };
+}
+
+/** Same name and user id as the web app and iOS, so a later save replaces this account's passkey. */
+async function passkeyUser(address: string): Promise<{ id: Uint8Array; name: string }> {
+  const trimmed = address.trim();
+  const short = trimmed.length > 18 ? `${trimmed.slice(0, 8)}…${trimmed.slice(-6)}` : trimmed;
+  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(trimmed.toLowerCase()));
+  return { id: new Uint8Array(digest), name: `MySocial · ${short}` };
+}
+
+/**
+ * Create a platform passkey for the vault and read its PRF output. `null` when cancelled,
+ * unsupported, or off `mysocial.network` (iOS only asserts that RP).
+ */
+export async function enrollVaultPasskey(
+  address: string,
+): Promise<{ credentialId: string; prfOutput: Uint8Array } | null> {
+  if (typeof PublicKeyCredential === 'undefined' || passkeyRpId() !== 'mysocial.network') return null;
+  try {
+    const user = await passkeyUser(address);
+    const created = (await navigator.credentials.create({
+      publicKey: {
+        challenge: asBuffer(randomBytes(32)),
+        rp: { name: 'MySocial', id: passkeyRpId() },
+        user: { id: asBuffer(user.id), name: user.name, displayName: user.name },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+        authenticatorSelection: {
+          authenticatorAttachment: 'platform',
+          residentKey: 'required',
+          requireResidentKey: true,
+          userVerification: 'required',
+        },
+        extensions: { prf: {} } as AuthenticationExtensionsClientInputs,
+      },
+    })) as PublicKeyCredential | null;
+    if (!created) return null;
+    const credentialId = bytesToBase64(new Uint8Array(created.rawId));
+    const prfOutput = await evaluatePasskeyPrf(credentialId);
+    return prfOutput ? { credentialId, prfOutput } : null;
   } catch {
     return null;
   }

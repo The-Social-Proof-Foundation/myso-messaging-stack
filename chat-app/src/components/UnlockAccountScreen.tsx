@@ -1,7 +1,8 @@
-import { type FormEvent, useState } from 'react';
+import { type FormEvent, useEffect, useState } from 'react';
 import { KeyRound } from 'lucide-react';
 
 import { useMySocialAuth } from '../contexts/MySocialAuthContext';
+import { chatAccountHasPasskey } from '../lib/account/account-session';
 
 /**
  * Shown after a Google/Apple sign-in on a browser that doesn't hold the recovery phrase yet.
@@ -13,6 +14,19 @@ export function UnlockAccountScreen() {
   const [phrase, setPhrase] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [hasPasskey, setHasPasskey] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void chatAccountHasPasskey().then((found) => {
+      if (cancelled) return;
+      setHasPasskey(found);
+      if (!found) setMode('phrase');
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   async function run(action: () => Promise<void>) {
     setBusy(true);
@@ -28,7 +42,7 @@ export function UnlockAccountScreen() {
 
   function submitPhrase(e: FormEvent) {
     e.preventDefault();
-    void run(() => unlockAccountWithPhrase(phrase));
+    void run(() => unlockAccountWithPhrase(phrase, hasPasskey === false));
   }
 
   return (
@@ -38,7 +52,9 @@ export function UnlockAccountScreen() {
         <div className="space-y-1">
           <h1 className="text-lg font-semibold text-secondary-900 dark:text-secondary-100">Unlock your messages</h1>
           <p className="text-sm text-secondary-600 dark:text-secondary-400">
-            Your messages are encrypted with your account&apos;s recovery phrase. Unlock it once on this browser.
+            {hasPasskey === false
+              ? 'Your account has no passkey yet. Enter your recovery phrase once and we’ll save a passkey for next time.'
+              : 'Your messages are encrypted with your account’s recovery phrase. Unlock it once on this browser.'}
           </p>
         </div>
 
@@ -77,17 +93,19 @@ export function UnlockAccountScreen() {
         {error && <p className="text-sm text-danger-500 dark:text-danger-400">{error}</p>}
 
         <div className="flex gap-4 text-sm">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => {
-              setError(null);
-              setMode(mode === 'passkey' ? 'phrase' : 'passkey');
-            }}
-            className="text-primary-500 hover:underline disabled:opacity-50"
-          >
-            {mode === 'passkey' ? 'Use recovery phrase instead' : 'Use passkey instead'}
-          </button>
+          {hasPasskey !== false && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setError(null);
+                setMode(mode === 'passkey' ? 'phrase' : 'passkey');
+              }}
+              className="text-primary-500 hover:underline disabled:opacity-50"
+            >
+              {mode === 'passkey' ? 'Use recovery phrase instead' : 'Use passkey instead'}
+            </button>
+          )}
           <button
             type="button"
             disabled={busy}
