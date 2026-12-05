@@ -1,5 +1,5 @@
 diff --git a/dist/client.mjs b/dist/client.mjs
-index ae01c6e71c3ca5b96dddf516bea938f3a8df0780..54e7f5cbfa3ba5b540b95cd761214f2aefe71466 100644
+index ae01c6e71c3ca5b96dddf516bea938f3a8df0780..b4e6aa8829e771207378e34a63a75f75b12243d9 100644
 --- a/dist/client.mjs
 +++ b/dist/client.mjs
 @@ -24,7 +24,11 @@ import { MySoMessagingStackTransactions } from "./transactions.mjs";
@@ -15,7 +15,31 @@ index ae01c6e71c3ca5b96dddf516bea938f3a8df0780..54e7f5cbfa3ba5b540b95cd761214f2a
  
  //#region src/client.ts
  /**
-@@ -1165,12 +1169,12 @@ var MySoMessagingStackClient = class {
+@@ -902,6 +906,10 @@ var MySoMessagingStackClient = class {
+ 	async #sendEnvelope(params) {
+ 		const { groupId, encryptionHistoryId } = params.groupIds;
+ 		const kind = relayerKindForEnvelope(params.envelope);
++		const senderSession = this.#senderMlsSession(groupId, params.senderAddress);
++		const readers = this.#e2eeFlag(groupId).then((flag) => flag === "mls1" ? this.#onChainReaders(groupId) : null);
++		senderSession.catch(() => {});
++		readers.catch(() => {});
+ 		const keyVersion = await this.view.getCurrentKeyVersion({ encryptionHistoryId });
+ 		const aad = buildMessageAad({
+ 			groupId,
+@@ -918,10 +926,10 @@ var MySoMessagingStackClient = class {
+ 		});
+ 		let rowText = sealed.ciphertext;
+ 		let rowNonce = sealed.nonce;
+-		const sender = await this.#senderMlsSession(groupId, params.senderAddress);
++		const sender = await senderSession;
+ 		const mls = sender !== null;
+ 		if (sender) {
+-			rowText = await sender.seal(groupId, await this.#onChainReaders(groupId), {
++			rowText = await sender.seal(groupId, await readers ?? await this.#onChainReaders(groupId), {
+ 				nonce: sealed.nonce,
+ 				keyVersion: sealed.keyVersion,
+ 				ciphertext: sealed.ciphertext
+@@ -1165,12 +1173,12 @@ var MySoMessagingStackClient = class {
  	}
  	/** Lowercase wallets holding MessagingReader on-chain (the MLS membership rule's source of truth). */
  	async #onChainReaders(groupId) {
@@ -30,3 +54,54 @@ index ae01c6e71c3ca5b96dddf516bea938f3a8df0780..54e7f5cbfa3ba5b540b95cd761214f2a
  	}
  	async #storedMlsRow(groupId, messageId) {
  		return (await this.#mls.rows(groupId, { limit: 1e6 })).find((r) => r.messageId === messageId);
+diff --git a/dist/mls/session.mjs b/dist/mls/session.mjs
+index d8e0d92986e3b5b9a725dfdd57b49301d0affaae..ccfa94e134be2fe8b638f34821d4b95f4ffbb934 100644
+--- a/dist/mls/session.mjs
++++ b/dist/mls/session.mjs
+@@ -60,6 +60,12 @@ var MlsSession = class MlsSession {
+ 		this.#queue = run.catch(() => {});
+ 		return run;
+ 	}
++	#backupQueue = Promise.resolve();
++	#backupExclusive(fn) {
++		const run = this.#backupQueue.then(fn, fn);
++		this.#backupQueue = run.catch(() => {});
++		return run;
++	}
+ 	/** Restore this device, or create it: fresh MLS key, wallet-signed certificate, KeyPackages. */
+ 	static async open(options) {
+ 		const identity = options.identity ?? options.signer;
+@@ -867,7 +873,7 @@ var MlsSession = class MlsSession {
+ 	* device holds. Returns rows restored + backed up.
+ 	*/
+ 	enableBackup(prf) {
+-		return this.#exclusive(async () => {
++		return this.#backupExclusive(async () => {
+ 			if (!this.#o.relayer.putBackupSegment) throw new Error("relayer has no backup support");
+ 			const key = await deriveBackupKey(prf, this.wallet);
+ 			await this.#o.store.setMeta("backup-key", JSON.stringify(key));
+@@ -880,21 +886,21 @@ var MlsSession = class MlsSession {
+ 	}
+ 	/** Upload rows this device holds that aren't backed up yet (no-op when backup is off). */
+ 	backupNow() {
+-		return this.#exclusive(async () => {
++		return this.#backupExclusive(async () => {
+ 			const key = await this.backupKey();
+ 			return key ? this.#backupNow(key) : 0;
+ 		});
+ 	}
+ 	/** Import every backed-up row (e.g. on a new device, after `enableBackup`). */
+ 	restoreBackup() {
+-		return this.#exclusive(async () => {
++		return this.#backupExclusive(async () => {
+ 			const key = await this.backupKey();
+ 			return key ? this.#restoreBackup(key) : 0;
+ 		});
+ 	}
+ 	/** Turn backup off on this device; with `deleteRemote`, also delete the backup itself. */
+ 	disableBackup(options = {}) {
+-		return this.#exclusive(async () => {
++		return this.#backupExclusive(async () => {
+ 			const key = await this.backupKey();
+ 			if (key && options.deleteRemote) await this.#o.relayer.deleteBackup?.(this.#id, key.keyId);
+ 			if (key) await this.#o.store.setMeta(`backup-cursor:${key.keyId}`, null);
