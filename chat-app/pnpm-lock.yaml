@@ -9,7 +9,7 @@ overrides:
 
 patchedDependencies:
   '@socialproof/myso-messaging-stack@0.3.4':
-    hash: dc3c12095ea173705c164624b14b522e15b0c9e68e0ca9fab4d44f97912eee97
+    hash: 1d8358c5d5d248f55121f4b64cf8775f01280a3c74281ce3536af403572dba7a
     path: patches/@socialproof__myso-messaging-stack@0.3.4.patch
 
 importers:
@@ -54,7 +54,7 @@ importers:
         version: 0.0.1(@socialproof/bcs@0.0.2)(@socialproof/myso@0.0.4(typescript@5.8.3))
       '@socialproof/myso-messaging-stack':
         specifier: ^0.3.4
-        version: 0.3.4(patch_hash=dc3c12095ea173705c164624b14b522e15b0c9e68e0ca9fab4d44f97912eee97)(@socialproof/bcs@0.0.2)(@socialproof/mydata@0.0.4(@socialproof/myso@0.0.4(typescript@5.8.3)))(@socialproof/myso-groups@0.0.1(@socialproof/bcs@0.0.2)(@socialproof/myso@0.0.4(typescript@5.8.3)))(@socialproof/myso@0.0.4(typescript@5.8.3))
+        version: 0.3.4(patch_hash=1d8358c5d5d248f55121f4b64cf8775f01280a3c74281ce3536af403572dba7a)(@socialproof/bcs@0.0.2)(@socialproof/mydata@0.0.4(@socialproof/myso@0.0.4(typescript@5.8.3)))(@socialproof/myso-groups@0.0.1(@socialproof/bcs@0.0.2)(@socialproof/myso@0.0.4(typescript@5.8.3)))(@socialproof/myso@0.0.4(typescript@5.8.3))
       '@socialproof/myso-mls':
         specifier: 0.1.0
         version: 0.1.0
@@ -5252,7 +5252,7 @@ snapshots:
       '@socialproof/bcs': 0.0.2
       '@socialproof/myso': 0.0.4(typescript@5.8.3)
 
-  '@socialproof/myso-messaging-stack@0.3.4(patch_hash=dc3c12095ea173705c164624b14b522e15b0c9e68e0ca9fab4d44f97912eee97)(@socialproof/bcs@0.0.2)(@socialproof/mydata@0.0.4(@socialproof/myso@0.0.4(typescript@5.8.3)))(@socialproof/myso-groups@0.0.1(@socialproof/bcs@0.0.2)(@socialproof/myso@0.0.4(typescript@5.8.3)))(@socialproof/myso@0.0.4(typescript@5.8.3))':
+  '@socialproof/myso-messaging-stack@0.3.4(patch_hash=1d8358c5d5d248f55121f4b64cf8775f01280a3c74281ce3536af403572dba7a)(@socialproof/bcs@0.0.2)(@socialproof/mydata@0.0.4(@socialproof/myso@0.0.4(typescript@5.8.3)))(@socialproof/myso-groups@0.0.1(@socialproof/bcs@0.0.2)(@socialproof/myso@0.0.4(typescript@5.8.3)))(@socialproof/myso@0.0.4(typescript@5.8.3))':
     dependencies:
       '@noble/hashes': 2.0.1
       '@noble/post-quantum': 0.5.4

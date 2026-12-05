@@ -51,6 +51,7 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
 
 const MAX_COMMIT_ATTEMPTS = 4;
 const SYNC_PAGE = 100;
+const LIVE_SYNC_TRUST_MS = 5 * 60_000;
 /** Welcomes are polled at most this often per session (on demand, not on a timer). */
 const WELCOME_POLL_MS = 5_000;
 /** After a failed external join / resync, wait this long before trying that group again. */
@@ -669,7 +670,12 @@ export class MlsSession {
 	}
 
 	async #reconcile(key: string, onChainReaders: Set<string>): Promise<void> {
-		const readers = new Set([...onChainReaders].map((r) => r.toLowerCase()));
+		let readers = new Set([...onChainReaders].map((r) => r.toLowerCase()));
+		const missing = this.members(key).some((m) => m.certificate && !readers.has(m.certificate.wallet.toLowerCase()));
+		if (missing && this.#o.onChainReaders) {
+			const fresh = await this.#o.onChainReaders(key).catch(() => null);
+			if (fresh) readers = new Set([...fresh].map((r) => r.toLowerCase()));
+		}
 		const bad: number[] = [];
 		const unknown = new Set<string>();
 		const myKey = this.certificate.mls_key;
@@ -707,7 +713,7 @@ export class MlsSession {
 	): Promise<Uint8Array> {
 		return this.#exclusive(async () => {
 			const key = groupId.toLowerCase();
-			await this.#sync(key); // apply pending commits first, so we check the real member list
+			if (!(await this.#caughtUp(key))) await this.#sync(key); // apply pending commits first, so we check the real member list
 			if (this.#desynced.has(key)) throw new MlsGroupUnavailableError(key, 'not-joined');
 			await this.#reconcile(key, onChainReaders);
 			const group = this.#group(key);
@@ -743,16 +749,46 @@ export class MlsSession {
 	 * can't apply, or traffic from an epoch ahead of ours, means this device fell out of sync: it
 	 * resyncs by external commit and carries on from there.
 	 */
-	sync(groupId: string): Promise<UnwrappedRow[]> {
-		return this.#exclusive(() => this.#sync(groupId.toLowerCase()));
+	sync(groupId: string, hint?: RelayerMessage[]): Promise<UnwrappedRow[]> {
+		return this.#exclusive(() => this.#sync(groupId.toLowerCase(), hint));
 	}
 
-	async #sync(key: string): Promise<UnwrappedRow[]> {
+	#watching = new Map<string, number>();
+	#tip = new Map<string, number>();
+	#syncedAt = new Map<string, number>();
+
+	watch(groupId: string): () => void {
+		const key = groupId.toLowerCase();
+		this.#watching.set(key, (this.#watching.get(key) ?? 0) + 1);
+		let done = false;
+		return () => {
+			if (done) return;
+			done = true;
+			const left = (this.#watching.get(key) ?? 1) - 1;
+			if (left > 0) this.#watching.set(key, left);
+			else {
+				this.#watching.delete(key);
+				this.#tip.delete(key);
+			}
+		};
+	}
+
+	async #caughtUp(key: string): Promise<boolean> {
+		if (!this.#watching.has(key)) return false;
+		const tip = this.#tip.get(key);
+		if (tip === undefined || this.#now() - (this.#syncedAt.get(key) ?? 0) > LIVE_SYNC_TRUST_MS) return false;
+		return (await this.#o.store.getCursor(key)) >= tip;
+	}
+
+	async #sync(key: string, hint?: RelayerMessage[]): Promise<UnwrappedRow[]> {
 		const out: UnwrappedRow[] = [];
 		let resynced = false;
 		const startEpoch = this.#group(key)?.epoch();
+		if (hint?.length && this.#watching.has(key)) {
+			this.#tip.set(key, Math.max(this.#tip.get(key) ?? 0, ...hint.map((r) => r.order)));
+		}
 		try {
-			return await this.#syncLoop(key, out, () => resynced, () => (resynced = true));
+			return await this.#syncLoop(key, out, () => resynced, () => (resynced = true), hint);
 		} finally {
 			// The epoch moved: make sure the relayer's GroupInfo is current, or external joins
 			// (new devices, resyncs) stall. Normally the committer does this; if its response was
@@ -774,12 +810,24 @@ export class MlsSession {
 		out: UnwrappedRow[],
 		hasResynced: () => boolean,
 		markResynced: () => void,
+		hint?: RelayerMessage[],
 	): Promise<UnwrappedRow[]> {
 		for (;;) {
 			let group = this.#group(key);
 			if (!group?.isActive()) return out;
 			const cursor = await this.#o.store.getCursor(key);
-			const page = await this.#o.relayer.fetchRows(this.#o.signer, key, cursor, SYNC_PAGE);
+			let page: { messages: RelayerMessage[]; hasNext: boolean } | null = null;
+			if (hint?.length) {
+				const rows = [...hint].sort((a, b) => a.order - b.order);
+				hint = undefined;
+				if (rows[rows.length - 1]!.order <= cursor) {
+					this.#syncedAt.set(key, this.#now());
+					return out;
+				}
+				const next = rows.filter((r) => r.order > cursor);
+				if (next.every((r, i) => r.order === cursor + 1 + i)) page = { messages: next, hasNext: false };
+			}
+			page ??= await this.#o.relayer.fetchRows(this.#o.signer, key, cursor, SYNC_PAGE);
 			const fresh: UnwrappedRow[] = [];
 			let last = cursor;
 			let shareDays = 0;
@@ -832,7 +880,10 @@ export class MlsSession {
 			await this.#o.store.setCursor(key, last);
 			out.push(...fresh);
 			if (shareDays > 0) await this.#shareRecent(key, shareDays).catch(() => {});
-			if (!page.hasNext || page.messages.length === 0) return out;
+			if (!page.hasNext || page.messages.length === 0) {
+				this.#syncedAt.set(key, this.#now());
+				return out;
+			}
 		}
 	}
 

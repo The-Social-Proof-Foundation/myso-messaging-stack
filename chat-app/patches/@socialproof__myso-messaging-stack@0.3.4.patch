@@ -1,5 +1,5 @@
 diff --git a/dist/client.mjs b/dist/client.mjs
-index ae01c6e71c3ca5b96dddf516bea938f3a8df0780..4067d2ca9490bb7a18a1a86c268ee197327f97ec 100644
+index ae01c6e71c3ca5b96dddf516bea938f3a8df0780..3701f1abf3633ed9fe86ba4afaad151d83e3f366 100644
 --- a/dist/client.mjs
 +++ b/dist/client.mjs
 @@ -24,7 +24,11 @@ import { MySoMessagingStackTransactions } from "./transactions.mjs";
@@ -15,19 +15,32 @@ index ae01c6e71c3ca5b96dddf516bea938f3a8df0780..4067d2ca9490bb7a18a1a86c268ee197
  
  //#region src/client.ts
  /**
-@@ -672,6 +676,7 @@ var MySoMessagingStackClient = class {
+@@ -672,12 +676,17 @@ var MySoMessagingStackClient = class {
  	async *subscribe(options) {
  		const { groupId, encryptionHistoryId } = this.derive.resolveGroupRef(options.groupRef);
  		const approveContext = this.#approveContextSpread(options);
 +		let mlsAfter = options.afterOrder;
++		const unwatch = this.#mls?.watch(groupId);
++		try {
  		for await (const event of this.transport.subscribe({
  			signer: options.signer,
  			groupId,
-@@ -690,7 +695,10 @@ var MySoMessagingStackClient = class {
+ 			afterOrder: options.afterOrder,
+ 			signal: options.signal
+-		})) switch (event.type) {
++		})) {
++		if (event.type === "message.created" && (event.message.kind === "system" || event.message.kind === "commit")) this.#readersCache.delete(groupId.toLowerCase());
++		switch (event.type) {
+ 			case "message.created":
+ 			case "message.deleted":
+ 			case "message.edited": {
+@@ -689,8 +698,11 @@ var MySoMessagingStackClient = class {
+ 				}
  				if (mlsGroup) {
  					try {
- 						const fresh = await this.#mls.sync(groupId);
+-						const fresh = await this.#mls.sync(groupId);
 -						for (const message of await this.#decryptUnwrapped(fresh, {
++						const fresh = await this.#mls.sync(groupId, event.type === "message.created" ? [event.message] : void 0);
 +						const floor = mlsAfter;
 +						const rows = floor === void 0 ? fresh : (await this.#mls.rows(groupId, { limit: 200 })).filter((r) => r.order > floor);
 +						for (const r of rows) mlsAfter = Math.max(mlsAfter ?? r.order, r.order);
@@ -35,18 +48,29 @@ index ae01c6e71c3ca5b96dddf516bea938f3a8df0780..4067d2ca9490bb7a18a1a86c268ee197
  							groupId,
  							encryptionHistoryId
  						}, approveContext)) yield {
-@@ -902,6 +910,10 @@ var MySoMessagingStackClient = class {
+@@ -746,6 +758,10 @@ var MySoMessagingStackClient = class {
+ 				};
+ 				break;
+ 		}
++		}
++		} finally {
++			unwatch?.();
++		}
+ 	}
+ 	/** Add the signer's reaction to a message (an encrypted `reaction` event). */
+ 	async addReaction(options) {
+@@ -902,6 +918,10 @@ var MySoMessagingStackClient = class {
  	async #sendEnvelope(params) {
  		const { groupId, encryptionHistoryId } = params.groupIds;
  		const kind = relayerKindForEnvelope(params.envelope);
 +		const senderSession = this.#senderMlsSession(groupId, params.senderAddress);
-+		const readers = this.#e2eeFlag(groupId).then((flag) => flag === "mls1" ? this.#onChainReaders(groupId) : null);
++		const readers = this.#e2eeFlag(groupId).then((flag) => flag === "mls1" ? this.#cachedReaders(groupId) : null);
 +		senderSession.catch(() => {});
 +		readers.catch(() => {});
  		const keyVersion = await this.view.getCurrentKeyVersion({ encryptionHistoryId });
  		const aad = buildMessageAad({
  			groupId,
-@@ -918,10 +930,10 @@ var MySoMessagingStackClient = class {
+@@ -918,10 +938,10 @@ var MySoMessagingStackClient = class {
  		});
  		let rowText = sealed.ciphertext;
  		let rowNonce = sealed.nonce;
@@ -59,9 +83,32 @@ index ae01c6e71c3ca5b96dddf516bea938f3a8df0780..4067d2ca9490bb7a18a1a86c268ee197
  				nonce: sealed.nonce,
  				keyVersion: sealed.keyVersion,
  				ciphertext: sealed.ciphertext
-@@ -1165,12 +1177,12 @@ var MySoMessagingStackClient = class {
+@@ -962,7 +982,7 @@ var MySoMessagingStackClient = class {
+ 			} : void 0
+ 		});
+ 		if (mls) {
+-			const stored = await this.transport.fetchMessage({
++			const stored = result.message ?? await this.transport.fetchMessage({
+ 				signer: params.signer,
+ 				messageId: result.messageId,
+ 				groupId
+@@ -1164,13 +1184,26 @@ var MySoMessagingStackClient = class {
+ 		return result;
  	}
  	/** Lowercase wallets holding MessagingReader on-chain (the MLS membership rule's source of truth). */
++	#readersCache = /* @__PURE__ */ new Map();
++	#cachedReaders(groupId) {
++		const key = groupId.toLowerCase();
++		const hit = this.#readersCache.get(key);
++		if (hit && Date.now() - hit.at < 6e4) return hit.readers;
++		const readers = this.#onChainReaders(groupId);
++		this.#readersCache.set(key, {
++			readers,
++			at: Date.now()
++		});
++		readers.catch(() => this.#readersCache.delete(key));
++		return readers;
++	}
  	async #onChainReaders(groupId) {
 -		const reader = messagingPermissionTypes(this.packageConfig.originalPackageId).MessagingReader;
 +		const reader = permissionTypeKey(messagingPermissionTypes(this.packageConfig.originalPackageId).MessagingReader);
@@ -75,10 +122,18 @@ index ae01c6e71c3ca5b96dddf516bea938f3a8df0780..4067d2ca9490bb7a18a1a86c268ee197
  	async #storedMlsRow(groupId, messageId) {
  		return (await this.#mls.rows(groupId, { limit: 1e6 })).find((r) => r.messageId === messageId);
 diff --git a/dist/mls/session.mjs b/dist/mls/session.mjs
-index d8e0d92986e3b5b9a725dfdd57b49301d0affaae..ccfa94e134be2fe8b638f34821d4b95f4ffbb934 100644
+index d8e0d92986e3b5b9a725dfdd57b49301d0affaae..af114a8480a0ce35845f9547633eb60143f7f16c 100644
 --- a/dist/mls/session.mjs
 +++ b/dist/mls/session.mjs
-@@ -60,6 +60,12 @@ var MlsSession = class MlsSession {
+@@ -16,6 +16,7 @@ function sameBytes(a, b) {
+ }
+ const MAX_COMMIT_ATTEMPTS = 4;
+ const SYNC_PAGE = 100;
++const LIVE_SYNC_TRUST_MS = 5 * 6e4;
+ /** Welcomes are polled at most this often per session (on demand, not on a timer). */
+ const WELCOME_POLL_MS = 5e3;
+ /** After a failed external join / resync, wait this long before trying that group again. */
+@@ -60,6 +61,12 @@ var MlsSession = class MlsSession {
  		this.#queue = run.catch(() => {});
  		return run;
  	}
@@ -91,7 +146,115 @@ index d8e0d92986e3b5b9a725dfdd57b49301d0affaae..ccfa94e134be2fe8b638f34821d4b95f
  	/** Restore this device, or create it: fresh MLS key, wallet-signed certificate, KeyPackages. */
  	static async open(options) {
  		const identity = options.identity ?? options.signer;
-@@ -867,7 +873,7 @@ var MlsSession = class MlsSession {
+@@ -479,7 +486,11 @@ var MlsSession = class MlsSession {
+ 		return this.#exclusive(() => this.#reconcile(groupId.toLowerCase(), onChainReaders));
+ 	}
+ 	async #reconcile(key, onChainReaders) {
+-		const readers = new Set([...onChainReaders].map((r) => r.toLowerCase()));
++		let readers = new Set([...onChainReaders].map((r) => r.toLowerCase()));
++		if (this.members(key).some((m) => m.certificate && !readers.has(m.certificate.wallet.toLowerCase())) && this.#o.onChainReaders) {
++			const fresh = await this.#o.onChainReaders(key).catch(() => null);
++			if (fresh) readers = new Set([...fresh].map((r) => r.toLowerCase()));
++		}
+ 		const bad = [];
+ 		const unknown = /* @__PURE__ */ new Set();
+ 		const myKey = this.certificate.mls_key;
+@@ -510,7 +521,7 @@ var MlsSession = class MlsSession {
+ 	seal(groupId, onChainReaders, inner) {
+ 		return this.#exclusive(async () => {
+ 			const key = groupId.toLowerCase();
+-			await this.#sync(key);
++			if (!await this.#caughtUp(key)) await this.#sync(key);
+ 			if (this.#desynced.has(key)) throw new MlsGroupUnavailableError(key, "not-joined");
+ 			await this.#reconcile(key, onChainReaders);
+ 			const group = this.#group(key);
+@@ -541,15 +552,40 @@ var MlsSession = class MlsSession {
+ 	* can't apply, or traffic from an epoch ahead of ours, means this device fell out of sync: it
+ 	* resyncs by external commit and carries on from there.
+ 	*/
+-	sync(groupId) {
+-		return this.#exclusive(() => this.#sync(groupId.toLowerCase()));
++	sync(groupId, hint) {
++		return this.#exclusive(() => this.#sync(groupId.toLowerCase(), hint));
++	}
++	#watching = /* @__PURE__ */ new Map();
++	#tip = /* @__PURE__ */ new Map();
++	#syncedAt = /* @__PURE__ */ new Map();
++	watch(groupId) {
++		const key = groupId.toLowerCase();
++		this.#watching.set(key, (this.#watching.get(key) ?? 0) + 1);
++		let done = false;
++		return () => {
++			if (done) return;
++			done = true;
++			const left = (this.#watching.get(key) ?? 1) - 1;
++			if (left > 0) this.#watching.set(key, left);
++			else {
++				this.#watching.delete(key);
++				this.#tip.delete(key);
++			}
++		};
++	}
++	async #caughtUp(key) {
++		if (!this.#watching.has(key)) return false;
++		const tip = this.#tip.get(key);
++		if (tip === void 0 || this.#now() - (this.#syncedAt.get(key) ?? 0) > LIVE_SYNC_TRUST_MS) return false;
++		return await this.#o.store.getCursor(key) >= tip;
+ 	}
+-	async #sync(key) {
++	async #sync(key, hint) {
+ 		const out = [];
+ 		let resynced = false;
+ 		const startEpoch = this.#group(key)?.epoch();
++		if (hint?.length && this.#watching.has(key)) this.#tip.set(key, Math.max(this.#tip.get(key) ?? 0, ...hint.map((r) => r.order)));
+ 		try {
+-			return await this.#syncLoop(key, out, () => resynced, () => resynced = true);
++			return await this.#syncLoop(key, out, () => resynced, () => resynced = true, hint);
+ 		} finally {
+ 			const group = this.#group(key);
+ 			if (group?.isActive() && startEpoch !== void 0 && group.epoch() !== startEpoch) {
+@@ -559,12 +595,26 @@ var MlsSession = class MlsSession {
+ 			}
+ 		}
+ 	}
+-	async #syncLoop(key, out, hasResynced, markResynced) {
++	async #syncLoop(key, out, hasResynced, markResynced, hint) {
+ 		for (;;) {
+ 			let group = this.#group(key);
+ 			if (!group?.isActive()) return out;
+ 			const cursor = await this.#o.store.getCursor(key);
+-			const page = await this.#o.relayer.fetchRows(this.#o.signer, key, cursor, SYNC_PAGE);
++			let page = null;
++			if (hint?.length) {
++				const rows = [...hint].sort((a, b) => a.order - b.order);
++				hint = void 0;
++				if (rows[rows.length - 1].order <= cursor) {
++					this.#syncedAt.set(key, this.#now());
++					return out;
++				}
++				const next = rows.filter((r) => r.order > cursor);
++				if (next.every((r, i) => r.order === cursor + 1 + i)) page = {
++					messages: next,
++					hasNext: false
++				};
++			}
++			page ??= await this.#o.relayer.fetchRows(this.#o.signer, key, cursor, SYNC_PAGE);
+ 			const fresh = [];
+ 			let last = cursor;
+ 			let shareDays = 0;
+@@ -611,7 +661,10 @@ var MlsSession = class MlsSession {
+ 			await this.#o.store.setCursor(key, last);
+ 			out.push(...fresh);
+ 			if (shareDays > 0) await this.#shareRecent(key, shareDays).catch(() => {});
+-			if (!page.hasNext || page.messages.length === 0) return out;
++			if (!page.hasNext || page.messages.length === 0) {
++				this.#syncedAt.set(key, this.#now());
++				return out;
++			}
+ 		}
+ 	}
+ 	/**
+@@ -867,7 +920,7 @@ var MlsSession = class MlsSession {
  	* device holds. Returns rows restored + backed up.
  	*/
  	enableBackup(prf) {
@@ -100,7 +263,7 @@ index d8e0d92986e3b5b9a725dfdd57b49301d0affaae..ccfa94e134be2fe8b638f34821d4b95f
  			if (!this.#o.relayer.putBackupSegment) throw new Error("relayer has no backup support");
  			const key = await deriveBackupKey(prf, this.wallet);
  			await this.#o.store.setMeta("backup-key", JSON.stringify(key));
-@@ -880,21 +886,21 @@ var MlsSession = class MlsSession {
+@@ -880,21 +933,21 @@ var MlsSession = class MlsSession {
  	}
  	/** Upload rows this device holds that aren't backed up yet (no-op when backup is off). */
  	backupNow() {
@@ -125,3 +288,28 @@ index d8e0d92986e3b5b9a725dfdd57b49301d0affaae..ccfa94e134be2fe8b638f34821d4b95f
  			const key = await this.backupKey();
  			if (key && options.deleteRemote) await this.#o.relayer.deleteBackup?.(this.#id, key.keyId);
  			if (key) await this.#o.store.setMeta(`backup-cursor:${key.keyId}`, null);
+diff --git a/dist/relayer/http-transport.mjs b/dist/relayer/http-transport.mjs
+index af49cdb1f813690ca38c83f7d5a65d98885ea97b..dd9c953225eaf1d4951b24144a952e15198d16ab 100644
+--- a/dist/relayer/http-transport.mjs
++++ b/dist/relayer/http-transport.mjs
+@@ -164,14 +164,18 @@ var HTTPRelayerTransport = class HTTPRelayerTransport {
+ 			wirePayload.identity_class = params.attribution.identityClass;
+ 		}
+ 		const { body, headers } = await createBodyAuth(params.signer, wirePayload);
+-		return { messageId: (await this.#request(this.#relayerPath("/messages"), {
++		const response = await this.#request(this.#relayerPath("/messages"), {
+ 			method: "POST",
+ 			headers: {
+ 				...headers,
+ 				"Content-Type": "application/json"
+ 			},
+ 			body: JSON.stringify(body)
+-		})).message_id };
++		});
++		return {
++			messageId: response.message_id,
++			...response.message ? { message: fromWireMessage(response.message) } : {}
++		};
+ 	}
+ 	async fetchMessages(params) {
+ 		const queryParams = new URLSearchParams({ group_id: params.groupId });
