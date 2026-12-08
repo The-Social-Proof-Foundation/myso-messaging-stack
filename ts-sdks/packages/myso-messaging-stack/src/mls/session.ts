@@ -7,6 +7,7 @@ import { toHex } from '@socialproof/myso/utils';
 import { signAndCreateAuthHeaders } from '../relayer/auth-headers.js';
 import type { RelayerMessage } from '../relayer/types.js';
 import { Ed25519Keypair } from '@socialproof/myso/keypairs/ed25519';
+import { MLDSA65Keypair } from '@socialproof/myso/keypairs/mldsa65';
 
 import {
 	BACKUP_SEGMENT_PLAINTEXT_BYTES,
@@ -1364,16 +1365,22 @@ export class MlsSession {
 
 	// === Certificate renewal (on-chain device registry) ===
 
-	async #loadAuthority(slot: 'authority' | 'authority-pending'): Promise<Ed25519Keypair | null> {
+	/** The device's ML-DSA-65 authority key (an unreadable or non-ML-DSA-65 value counts as none). */
+	async #loadAuthority(slot: 'authority' | 'authority-pending'): Promise<MLDSA65Keypair | null> {
 		const secret = await this.#o.store.getMeta(slot);
-		return secret ? Ed25519Keypair.fromSecretKey(secret) : null;
+		if (!secret) return null;
+		try {
+			return MLDSA65Keypair.fromSecretKey(secret);
+		} catch {
+			return null;
+		}
 	}
 
-	async #saveAuthority(slot: 'authority' | 'authority-pending', key: Ed25519Keypair | null) {
+	async #saveAuthority(slot: 'authority' | 'authority-pending', key: MLDSA65Keypair | null) {
 		await this.#o.store.setMeta(slot, key ? key.getSecretKey() : null);
 	}
 
-	static #pub(key: Ed25519Keypair): string {
+	static #pub(key: MLDSA65Keypair): string {
 		return toHex(key.getPublicKey().toRawBytes());
 	}
 
@@ -1401,7 +1408,7 @@ export class MlsSession {
 			if (!reg) return 'off';
 			let authority = await this.#loadAuthority('authority');
 			if (!authority) {
-				authority = Ed25519Keypair.generate();
+				authority = MLDSA65Keypair.generate();
 				await this.#saveAuthority('authority', authority);
 				await this.#o.store.setMeta('authority-since', String(this.#now()));
 			}
@@ -1436,7 +1443,7 @@ export class MlsSession {
 			// Scheduled rotation, signed by the current authority key.
 			const since = Number((await this.#o.store.getMeta('authority-since')) ?? this.#now());
 			if (reg.submitter && this.#now() - since >= (reg.rotateAfterMs ?? ROTATE_AFTER_MS)) {
-				const next = Ed25519Keypair.generate();
+				const next = MLDSA65Keypair.generate();
 				await this.#saveAuthority('authority-pending', next);
 				try {
 					await reg.submitter.asAuthority(reg.chain.rotateTx(MlsSession.#pub(next)), authority);
@@ -1456,7 +1463,7 @@ export class MlsSession {
 	}
 
 	/** Issue a v2 certificate under `authority` if needed, then push it into every group. */
-	async #renewCertificate(authority: Ed25519Keypair) {
+	async #renewCertificate(authority: MLDSA65Keypair) {
 		const current = this.certificate;
 		const pub = MlsSession.#pub(authority);
 		if (current.v !== 2 || current.authority_key !== pub) {

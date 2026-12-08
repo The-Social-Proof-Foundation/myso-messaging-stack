@@ -9,6 +9,7 @@ import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 
 import { Ed25519Keypair } from '@socialproof/myso/keypairs/ed25519';
+import { MLDSA65Keypair } from '@socialproof/myso/keypairs/mldsa65';
 import type { Transaction } from '@socialproof/myso/transactions';
 import { toHex } from '@socialproof/myso/utils';
 import { describe, expect, it } from 'vitest';
@@ -129,7 +130,7 @@ describe.skipIf(!wasm)('MLS certificate renewal (real WASM)', () => {
 	const text = (rows: { encryptedText: Uint8Array }[]) => rows.map((r) => new TextDecoder().decode(r.encryptedText).replace(/\.+$/, ''));
 
 	it('TS-issued v2 certificates verify in the Rust crate byte-for-byte', async () => {
-		const authority = Ed25519Keypair.generate();
+		const authority = MLDSA65Keypair.generate();
 		const cert = await issueCertificateV2(authority, { wallet: '0xABC', device_id: 'web-1', mls_key: '0x' + 'aa'.repeat(32), issued_at_ms: 5 });
 		expect(cert.wallet).toBe('0xabc');
 		expect(mls.mlsVerifyCertificateV2(JSON.stringify(cert))).toBe(true);
@@ -225,9 +226,9 @@ describe.skipIf(!wasm)('MLS certificate renewal (real WASM)', () => {
 		const d = await w.device(Ed25519Keypair.generate(), 'tab');
 		await d.session.maintain();
 		// Simulate a crash after the rotate tx: the pending key is on-chain, not promoted locally.
-		const pending = Ed25519Keypair.generate();
+		const pending = MLDSA65Keypair.generate();
 		await d.store.setMeta('authority-pending', pending.getSecretKey());
-		const current = Ed25519Keypair.fromSecretKey((await d.store.getMeta('authority'))!);
+		const current = MLDSA65Keypair.fromSecretKey((await d.store.getMeta('authority'))!);
 		w.registry.execute(w.registry.rotateTx(toHex(pending.getPublicKey().toRawBytes())), { authority: toHex(current.getPublicKey().toRawBytes()) });
 		expect(await d.session.maintain()).toBe('current');
 		expect(d.session.certificate.authority_key).toBe(toHex(pending.getPublicKey().toRawBytes()));
@@ -278,8 +279,8 @@ describe.skipIf(!wasm)('MLS certificate renewal (real WASM)', () => {
 			now: w.now,
 		});
 		const owner = Ed25519Keypair.generate().toMySoAddress().toLowerCase();
-		const key = Ed25519Keypair.generate();
-		const cert = (k: Ed25519Keypair, deviceId: string, issued = w.now() - DAY) =>
+		const key = MLDSA65Keypair.generate();
+		const cert = (k: MLDSA65Keypair, deviceId: string, issued = w.now() - DAY) =>
 			issueCertificateV2(k, { wallet: owner, device_id: deviceId, mls_key: 'bb'.repeat(32), issued_at_ms: issued });
 
 		// Signed fine, but the device isn't registered: invalid (or unknown if just issued: lag).
@@ -288,7 +289,7 @@ describe.skipIf(!wasm)('MLS certificate renewal (real WASM)', () => {
 		// Registered: valid. A different key for that device: invalid. Tampered: invalid.
 		w.registry.execute(w.registry.registerTx('d3', toHex(key.getPublicKey().toRawBytes())), { account: owner });
 		expect(await cache.status(await cert(key, 'd3'))).toBe('valid');
-		expect(await cache.status(await cert(Ed25519Keypair.generate(), 'd3'))).toBe('invalid');
+		expect(await cache.status(await cert(MLDSA65Keypair.generate(), 'd3'))).toBe('invalid');
 		expect(await cache.status({ ...(await cert(key, 'd3')), mls_key: 'cc'.repeat(32) })).toBe('invalid');
 	});
 });

@@ -1,5 +1,5 @@
 import type { ClientWithCoreApi } from '@socialproof/myso/client';
-import type { Signer } from '@socialproof/myso/cryptography';
+import type { Signer, Keypair } from '@socialproof/myso/cryptography';
 import { Ed25519Keypair } from '@socialproof/myso/keypairs/ed25519';
 import type { Transaction } from '@socialproof/myso/transactions';
 import {
@@ -256,7 +256,7 @@ async function adoptLegacySessionCopy(): Promise<void> {
  * Signer whose address is the zkLogin account. Chain calls such as paid-messaging
  * `setPolicy` read `toMySoAddress()` and `signAndExecuteTransaction`.
  */
-export function zkLoginTransactionSigner(ephemeral: Ed25519Keypair): Signer {
+export function zkLoginTransactionSigner(ephemeral: Keypair): Signer {
   const address = zkLoginChainAddress();
   if (!address) return ephemeral;
   return new Proxy(ephemeral, {

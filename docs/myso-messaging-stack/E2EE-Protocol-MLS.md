@@ -50,7 +50,9 @@ A v1 zkLogin certificate can't be verified once its proof is past `max_epoch`. v
 without ever needing a new proof.
 
 **Registry.** `messaging::mls_device_registry` (myso-core `crates/myso-framework/packages/messaging`)
-holds one record per `(owner, device_id)`: `authority_key` (ed25519), `previous_key` +
+holds one record per `(owner, device_id)`: `authority_key` (ML-DSA-65, 1952 bytes; its address is
+`blake2b256(0x07 || key)`, so `rotate` / `revoke_by_device` still authorize once the network requires
+post-quantum signatures), `previous_key` +
 `previous_valid_until_ms`, `generation`, `registered_at_ms`, `revoked_at_ms`. The `MlsDeviceRegistry`
 object is derived from `MessagingNamespace` (key `mls_device_registry`): new chains create it in
 `create_genesis_objects`, an existing chain once via `messaging::create_mls_device_registry`.
@@ -66,8 +68,8 @@ Revocation is permanent for that device id (a retired device comes back under a 
 authority key can't serve two devices.
 
 **v2 certificate.** `{ "v": 2, "wallet", "device_id", "mls_key", "issued_at_ms",
-"authority_key", "sig", "signer_key": "authority" }`. `sig` is the authority key's raw ed25519
-signature over
+"authority_key", "sig", "signer_key": "authority" }`. `sig` is the authority key's raw ML-DSA-65
+signature (3309 bytes, pure, empty context) over
 `myso-mls-device-v2:{wallet}:{device_id}:{mls_key}:{issued_at_ms}:{authority_key}`.
 
 A v2 certificate is valid iff the signature verifies, the record exists and isn't revoked, and

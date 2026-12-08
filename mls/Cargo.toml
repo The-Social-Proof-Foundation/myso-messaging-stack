@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 getrandom = "0.2"
 hex = "0.4.3"
+libcrux-ml-dsa = { version = "0.0.12", default-features = false, features = ["std", "mldsa65"] }
 libcrux-ml-kem = "0.0.10"
 openmls = "0.9.2"
 openmls_basic_credential = "0.6.0"
@@ -43,3 +44,6 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 opt-level = "z"
 lto = true
 codegen-units = 1
+
+[dev-dependencies]
+base64 = "0.22"

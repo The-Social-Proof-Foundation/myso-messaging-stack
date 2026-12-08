@@ -1,6 +1,6 @@
 /**
  * Social accounts: every Google/Apple account is the 1-of-2 multisig
- * {zkLogin member (index 0), phrase Ed25519 member (index 1)}, weights 1, threshold 1.
+ * {zkLogin member (index 0), phrase ML-DSA-65 member (index 1)}, weights 1, threshold 1.
  * Member order is part of the address and must match mysocial-frontend
  * `lib/account/social-account.ts`, the TS SDK, the Swift kit and the salt service.
  *
@@ -8,14 +8,16 @@
  * is unusable until it is unlocked anyway.
  */
 
-import type { PublicKey } from '@socialproof/myso/cryptography';
-import { Ed25519PublicKey, type Ed25519Keypair } from '@socialproof/myso/keypairs/ed25519';
+import type { Keypair, PublicKey } from '@socialproof/myso/cryptography';
+import { MLDSA65PublicKey } from '@socialproof/myso/keypairs/mldsa65';
 import { MultiSigPublicKey } from '@socialproof/myso/multisig';
 import { fromHex, toHex } from '@socialproof/myso/utils';
 import { toZkLoginPublicIdentifier } from '@socialproof/myso/zklogin';
 
-/** Phrase member path; also the private-balance and messaging-key seed. */
-export const PHRASE_DERIVATION_PATH = "m/44'/6976'/0'/0'/0'";
+/** Phrase member (account key) path: ML-DSA-65. */
+export const PHRASE_DERIVATION_PATH = "m/94'/6976'/0'/0'/0'";
+/** Ed25519 private-keys path: the messaging ML-KEM key and message backup seed (never signs on chain). */
+export const PRIVATE_KEYS_DERIVATION_PATH = "m/44'/6976'/0'/0'/0'";
 
 export type AccountKind = 'social' | 'phrase';
 
@@ -25,7 +27,7 @@ export interface StoredAccount {
   kind: AccountKind;
   /** Social accounts only. */
   zkLogin?: { iss: string; addressSeed: string };
-  /** Hex Ed25519 key of the phrase member. */
+  /** Hex ML-DSA-65 key of the phrase member (1952 bytes). */
   phrasePublicKey: string;
 }
 
@@ -38,9 +40,9 @@ export function socialAccountPublicKey(input: {
 }): MultiSigPublicKey {
   const phrase =
     typeof input.phrasePublicKey === 'string'
-      ? new Ed25519PublicKey(fromHex(input.phrasePublicKey))
+      ? new MLDSA65PublicKey(fromHex(input.phrasePublicKey))
       : input.phrasePublicKey;
-  if (phrase.flag() !== 0x00) throw new Error('Social account phrase member must be an Ed25519 key');
+  if (phrase.flag() !== 0x07) throw new Error('Social account phrase member must be an ML-DSA-65 key');
   return MultiSigPublicKey.fromPublicKeys({
     threshold: 1,
     publicKeys: [
@@ -64,7 +66,7 @@ export function verifyAccountMembers(account: StoredAccount): boolean {
   try {
     if (account.kind === 'phrase') {
       return (
-        new Ed25519PublicKey(fromHex(account.phrasePublicKey)).toMySoAddress() === account.address.toLowerCase()
+        new MLDSA65PublicKey(fromHex(account.phrasePublicKey)).toMySoAddress() === account.address.toLowerCase()
       );
     }
     return accountMultisig(account)?.toMySoAddress() === account.address.toLowerCase();
@@ -73,7 +75,7 @@ export function verifyAccountMembers(account: StoredAccount): boolean {
   }
 }
 
-export function isPhraseMember(account: StoredAccount, keypair: Ed25519Keypair): boolean {
+export function isPhraseMember(account: StoredAccount, keypair: Keypair): boolean {
   return toHex(keypair.getPublicKey().toRawBytes()) === account.phrasePublicKey.toLowerCase();
 }
 

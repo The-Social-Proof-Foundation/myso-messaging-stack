@@ -45,17 +45,18 @@ impl MlsDeviceKeys {
     }
 }
 
-/// Issue a v2 device certificate signed by `authority`; returns its JSON (the MLS identity).
+/// Issue a v2 device certificate signed by the ML-DSA-65 authority key with this 32-byte seed;
+/// returns its JSON (the MLS identity).
 #[wasm_bindgen(js_name = mlsIssueCertificateV2)]
 pub fn issue_certificate_v2(
-    authority: &MlsDeviceKeys,
+    authority_seed: &[u8],
     wallet: &str,
     device_id: &str,
     mls_key_hex: &str,
     issued_at_ms: f64,
 ) -> Result<String, JsError> {
-    let keys = authority.0.as_ref().ok_or_else(|| JsError::new("keys consumed"))?;
-    let cert = crate::DeviceCertificate::issue_v2(keys, wallet, device_id, mls_key_hex, issued_at_ms as i64)
+    let authority = crate::AuthorityKey::from_seed(authority_seed).map_err(js_err)?;
+    let cert = crate::DeviceCertificate::issue_v2(&authority, wallet, device_id, mls_key_hex, issued_at_ms as i64)
         .map_err(js_err)?;
     serde_json::to_string(&cert).map_err(|e| JsError::new(&e.to_string()))
 }

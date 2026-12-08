@@ -99,8 +99,12 @@ export class ChainKemKeyRegistry {
 		return record?.publicKey ?? null;
 	}
 
-	/** Account-signed: publish or replace the sender's ML-KEM-768 public key. */
-	publishTx(publicKey: Uint8Array, signature: Uint8Array): Transaction {
+	/**
+	 * Account-signed: publish or replace the sender's ML-KEM-768 public key. The transaction
+	 * sender binds the key to its address; `kem_key::publish` ignores `signature` (kept for the
+	 * function's argument list), so the default empty vector is all callers need.
+	 */
+	publishTx(publicKey: Uint8Array, signature: Uint8Array = new Uint8Array()): Transaction {
 		const tx = new Transaction();
 		tx.moveCall({
 			target: `${this.#o.latestPackageId}::kem_key::publish`,

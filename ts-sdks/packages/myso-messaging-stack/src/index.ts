@@ -166,6 +166,7 @@ export {
 	multisigMemberRawSignature,
 	parseSingleMemberMultisig,
 	verifyMultisigEd25519Member,
+	verifyMultisigKeyMember,
 	verifyMultisigStoredKey,
 } from './multisig.js';
 export type { MultisigMemberSignature } from './multisig.js';

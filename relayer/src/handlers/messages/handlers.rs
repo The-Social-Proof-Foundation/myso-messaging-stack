@@ -817,9 +817,12 @@ fn verify_message_signature(
     }
     let signature_bytes = hex::decode(signature_hex)
         .map_err(|e| ApiError::BadRequest(format!("Invalid hex in message_signature: {}", e)))?;
-    if signature_bytes.len() != 64 {
+    // The signing member's scheme fixes the length (64 for Ed25519, 3309 for ML-DSA-65).
+    let expected_len = auth.scheme.signature_length();
+    if signature_bytes.len() != expected_len {
         return Err(ApiError::BadRequest(format!(
-            "message_signature must be exactly 64 bytes, got {}",
+            "message_signature must be exactly {} bytes, got {}",
+            expected_len,
             signature_bytes.len()
         )));
     }

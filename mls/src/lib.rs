@@ -6,6 +6,7 @@
 //! (on-chain `MessagingReader` gate), then that ciphertext is sent as an MLS application message
 //! (per-message keys, forward secrecy, post-compromise security).
 
+pub mod authority;
 pub mod certificate;
 pub mod history;
 #[cfg(target_arch = "wasm32")]
@@ -18,6 +19,7 @@ pub mod kem;
 #[cfg(not(target_arch = "wasm32"))]
 uniffi::setup_scaffolding!();
 
+pub use authority::AuthorityKey;
 pub use certificate::DeviceCertificate;
 
 use openmls::prelude::{tls_codec::*, *};
@@ -818,7 +820,7 @@ mod tests {
         // Bob's phone: v1 certificate now, plus a long-lived authority key (registered on-chain).
         let bob_keys = DeviceKeys::generate().unwrap();
         let bob_mls = hex::encode(bob_keys.public_key());
-        let authority = DeviceKeys::generate().unwrap();
+        let authority = AuthorityKey::from_seed(&[5u8; 32]).unwrap();
         let v1 = DeviceCertificate {
             v: 1, wallet: "0xb".into(), device_id: "phone".into(), mls_key: bob_mls.clone(),
             issued_at_ms: 1, sig: "00".into(), signer_key: "00".into(), authority_key: None,
@@ -838,7 +840,7 @@ mod tests {
         for bad in [
             DeviceCertificate { mls_key: hex::encode([7u8; 32]), ..v2.clone() },
             DeviceCertificate { wallet: "0xc".into(), ..v2.clone() },
-            DeviceCertificate { authority_key: Some(hex::encode(DeviceKeys::generate().unwrap().public_key())), ..v2.clone() },
+            DeviceCertificate { authority_key: Some(hex::encode(AuthorityKey::from_seed(&[6u8; 32]).unwrap().public_key())), ..v2.clone() },
         ] {
             assert!(!bad.verify_authority_signature());
         }

@@ -104,7 +104,7 @@ export function buildCanonicalMessage(params: {
 
 /**
  * Sign the per-message canonical content.
- * Returns the raw 64-byte signature as a hex string.
+ * Returns the raw signature as a hex string (64 bytes Ed25519, 3309 bytes ML-DSA-65).
  */
 export async function signMessageContent(
 	signer: Signer,
@@ -131,7 +131,7 @@ export async function signMessageContent(
 	}
 	if (!parsed.signature) {
 		throw new Error(
-			'Unsupported signature scheme: only keypair signatures (Ed25519, Secp256k1, Secp256r1) are supported',
+			'Unsupported signature scheme: only keypair signatures (ML-DSA-65, Ed25519, Secp256k1, Secp256r1) are supported',
 		);
 	}
 	return toHex(parsed.signature);
@@ -146,7 +146,7 @@ export interface VerifyMessageSenderParams {
 	nonce: Uint8Array;
 	keyVersion: bigint;
 	senderAddress: string;
-	/** Hex-encoded 64-byte raw signature. */
+	/** Hex-encoded raw signature (64 bytes Ed25519, 3309 bytes ML-DSA-65). */
 	signature: string;
 	/**
 	 * Hex-encoded public key with scheme flag prefix (as returned by the relayer). Multisig

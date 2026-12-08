@@ -5,7 +5,7 @@
  * MLS device registry (E2EE M6: certificate renewal) — the TS side of
  * `messaging::mls_device_registry` (myso-core `crates/myso-framework/packages/messaging`).
  *
- * Each device has a long-lived ed25519 **authority key**, registered on-chain once by the account
+ * Each device has a long-lived ML-DSA-65 **authority key**, registered on-chain once by the account
  * (sponsored tx; for zkLogin the chain checks the proof when it runs). The authority key then signs
  * the device's v2 certificates, rotates itself and revokes devices, all without the account or a new
  * zkLogin proof. Anyone verifies a v2 certificate by its signature plus this registry.
@@ -13,7 +13,7 @@
 
 import { bcs } from '@socialproof/myso/bcs';
 import type { ClientWithCoreApi } from '@socialproof/myso/client';
-import { Ed25519Keypair } from '@socialproof/myso/keypairs/ed25519';
+import type { Keypair } from '@socialproof/myso/cryptography';
 import { Transaction } from '@socialproof/myso/transactions';
 import { fromHex, toHex } from '@socialproof/myso/utils';
 
@@ -180,7 +180,7 @@ export class ChainMlsDeviceRegistry implements MlsDeviceRegistryReader {
  */
 export interface MlsRegistrySubmitter {
 	asAccount(tx: Transaction): Promise<void>;
-	asAuthority(tx: Transaction, authority: Ed25519Keypair): Promise<void>;
+	asAuthority(tx: Transaction, authority: Keypair): Promise<void>;
 }
 
 /** The bytes a v2 certificate's authority key signs. Must match `myso-mls` `canonical_v2`. */
@@ -197,7 +197,7 @@ export function certificateCanonicalV2(c: {
 
 /** Issue a v2 certificate for this device's MLS key, signed by its authority key. */
 export async function issueCertificateV2(
-	authority: Ed25519Keypair,
+	authority: Keypair,
 	fields: { wallet: string; device_id: string; mls_key: string; issued_at_ms: number },
 ): Promise<MlsDeviceCertificate> {
 	const authority_key = toHex(authority.getPublicKey().toRawBytes());

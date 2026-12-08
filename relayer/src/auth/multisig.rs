@@ -109,6 +109,16 @@ pub async fn verify(
                 .map_err(|e| AuthError::SignatureVerificationFailed(e.to_string()))?;
             (SignatureScheme::Ed25519, public_key.as_bytes().to_vec())
         }
+        (MultisigMemberPublicKey::MlDsa65(public_key), MultisigMemberSignature::MlDsa65(sig)) => {
+            let simple = UserSignature::Simple(SimpleSignature::MlDsa65 {
+                signature: sig.clone(),
+                public_key: public_key.clone(),
+            });
+            UserSignatureVerifier::default()
+                .verify_personal_message(&PersonalMessage(Cow::Borrowed(message)), &simple)
+                .map_err(|e| AuthError::SignatureVerificationFailed(e.to_string()))?;
+            (SignatureScheme::MlDsa65, public_key.inner().to_vec())
+        }
         (MultisigMemberPublicKey::ZkLogin(identifier), MultisigMemberSignature::ZkLogin(auth)) => {
             let member_address = identifier.derive_address_padded().to_string();
             let serialized = UserSignature::ZkLogin(auth.clone()).to_bytes();
@@ -119,7 +129,7 @@ pub async fn verify(
         }
         _ => {
             return Err(AuthError::InvalidSignatureFormat(
-                "Multisig members must be Ed25519 or zkLogin, signed with the matching scheme"
+                "Multisig members must be ML-DSA-65, Ed25519 or zkLogin, signed with the matching scheme"
                     .to_string(),
             ))
         }
@@ -330,5 +340,96 @@ mod tests {
             verify(b"request", &plain, "0x1").await,
             Err(AuthError::InvalidSignatureFormat(_))
         ));
+    }
+
+    fn mldsa_social_committee(phrase: &myso_crypto::mldsa65::MlDsa65PrivateKey) -> MultisigCommittee {
+        MultisigCommittee::new(
+            vec![
+                social_committee(&phrase_key(1)).members()[0].clone(),
+                MultisigMember::new(
+                    MultisigMemberPublicKey::MlDsa65(Box::new(phrase.public_key())),
+                    1,
+                ),
+            ],
+            1,
+        )
+    }
+
+    fn sign_as_mldsa_phrase_member(
+        committee: &MultisigCommittee,
+        phrase: &myso_crypto::mldsa65::MlDsa65PrivateKey,
+        message: &[u8],
+    ) -> Vec<u8> {
+        use myso_crypto::MySoRandomizedSigner;
+        let UserSignature::Simple(SimpleSignature::MlDsa65 { signature, .. }) = phrase
+            .sign_personal_message_with_rng(
+                &mut rand::thread_rng(),
+                &PersonalMessage(Cow::Borrowed(message)),
+            )
+            .unwrap()
+        else {
+            panic!("ml-dsa-65 key signs ml-dsa-65");
+        };
+        UserSignature::Multisig(MultisigAggregatedSignature::new(
+            committee.clone(),
+            vec![MultisigMemberSignature::MlDsa65(signature)],
+            0b10,
+        ))
+        .to_bytes()
+    }
+
+    #[tokio::test]
+    async fn mldsa_phrase_member_resolves_to_account() {
+        let phrase = myso_crypto::mldsa65::MlDsa65PrivateKey::new([7; 32]);
+        let committee = mldsa_social_committee(&phrase);
+        let address = committee.derive_address().to_string();
+        let sig = sign_as_mldsa_phrase_member(&committee, &phrase, b"request");
+
+        let sender = verify(b"request", &sig, &address).await.unwrap();
+        assert_eq!(sender.member_index, 1);
+        assert_eq!(sender.scheme, SignatureScheme::MlDsa65);
+        assert_eq!(sender.public_key, phrase.public_key().inner().to_vec());
+
+        let stored = stored_public_key(&sender);
+        assert_eq!(stored[2], 0x07);
+        assert_eq!(&stored[3..3 + 1952], phrase.public_key().inner());
+
+        assert!(verify(b"other", &sig, &address).await.is_err());
+        let own = phrase.public_key().derive_address().to_string();
+        assert!(matches!(
+            verify(b"request", &sig, &own).await,
+            Err(AuthError::AddressMismatch { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn pq_shared_vector_addresses() {
+        // Same JSON as the TS SDK, myso-core and the salt service.
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/pq-social-account-vectors.json")).unwrap();
+        let pk_bytes = hex::decode(vectors["phrase"]["publicKeyHex"].as_str().unwrap()).unwrap();
+        let phrase_pk = myso_sdk_types::MlDsa65PublicKey::from_bytes(&pk_bytes).unwrap();
+        for account in vectors["accounts"].as_array().unwrap() {
+            let zk = ZkLoginPublicIdentifier::new(
+                account["iss"].as_str().unwrap().to_string(),
+                Bn254FieldElement::from_str_radix_10(account["addressSeed"].as_str().unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            let committee = MultisigCommittee::new(
+                vec![
+                    MultisigMember::new(MultisigMemberPublicKey::ZkLogin(zk), 1),
+                    MultisigMember::new(
+                        MultisigMemberPublicKey::MlDsa65(Box::new(phrase_pk.clone())),
+                        1,
+                    ),
+                ],
+                1,
+            );
+            assert_eq!(
+                committee.derive_address().to_string(),
+                account["address"].as_str().unwrap()
+            );
+        }
     }
 }

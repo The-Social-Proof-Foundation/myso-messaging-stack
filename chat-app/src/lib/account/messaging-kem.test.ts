@@ -5,7 +5,7 @@ import { toHex } from '@socialproof/myso/utils';
 import { describe, expect, it } from 'vitest';
 
 import { deriveMessagingKemKey } from './messaging-kem';
-import { PHRASE_DERIVATION_PATH } from './social-account';
+import { PRIVATE_KEYS_DERIVATION_PATH } from './social-account';
 
 // Shared with mysocial-frontend `lib/account/messaging-kem.test.ts`; iOS must match it too.
 const MNEMONIC =
@@ -15,7 +15,7 @@ const PUBLIC_KEY_SHA256 = '38d884ad721be2283a636dadbe34ac17589997af3192c41eb59fd
 
 describe('deriveMessagingKemKey', () => {
   it('matches the cross-platform vector', () => {
-    const phrase = Ed25519Keypair.deriveKeypair(MNEMONIC, PHRASE_DERIVATION_PATH);
+    const phrase = Ed25519Keypair.deriveKeypair(MNEMONIC, PRIVATE_KEYS_DERIVATION_PATH);
     const seed = decodeMySoPrivateKey(phrase.getSecretKey()).secretKey;
     expect(toHex(seed)).toBe(PHRASE_SEED);
     const key = deriveMessagingKemKey(seed);

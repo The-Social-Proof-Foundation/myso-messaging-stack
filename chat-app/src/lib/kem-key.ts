@@ -5,10 +5,9 @@ import {
   MLKEM768_SECRET_KEY_LENGTH,
 } from '@socialproof/myso-messaging-stack';
 import type { Signer } from '@socialproof/myso/cryptography';
-import { Ed25519Keypair } from '@socialproof/myso/keypairs/ed25519';
 import { fromHex, toHex } from '@socialproof/myso/utils';
 
-import { chatAccountAddress, chatAccountKemKey, chatAccountPhraseKey } from './account/account-session';
+import { chatAccountAddress, chatAccountKemKey } from './account/account-session';
 import type { MessagingClient } from './messaging-client-factory';
 import { signAndExecuteTransactionAndWait } from './sign-and-wait';
 
@@ -59,14 +58,6 @@ export function loadOrCreateKemKey(wallet: string): StoredKemKey {
   return fresh;
 }
 
-/** The Ed25519 key whose 64-byte signature `kem_key::publish` stores over the public key. */
-function bindingKey(signer: Signer): Ed25519Keypair {
-  const phrase = chatAccountPhraseKey();
-  if (phrase && chatAccountAddress() === signer.toMySoAddress().toLowerCase()) return phrase;
-  if (signer instanceof Ed25519Keypair) return signer;
-  throw new Error('Unlock your account so this device can publish its messaging key.');
-}
-
 /**
  * Publish this wallet's ML-KEM public key when it has none. Safe to call on every client start.
  * A different key already on chain is never replaced: other devices may depend on it.
@@ -79,9 +70,9 @@ export async function ensureKemKeyPublished(client: MessagingClient, signer: Sig
     if (toHex(existing) !== toHex(key.publicKey)) throw new KemKeyMismatchError();
     return;
   }
-  const signature = await bindingKey(signer).sign(key.publicKey);
-  if (signature.length !== 64) throw new Error('ML-KEM public key signature must be 64 bytes.');
-  await signAndExecuteTransactionAndWait(client, signer, registry.publishTx(key.publicKey, signature), {
+  // The transaction sender binds the key; `kem_key::publish` no longer checks a signature, so an
+  // ML-DSA-65 account (whose signatures don't fit the old 64-byte field) can publish too.
+  await signAndExecuteTransactionAndWait(client, signer, registry.publishTx(key.publicKey), {
     logPrefix: 'KEM key',
   });
 }

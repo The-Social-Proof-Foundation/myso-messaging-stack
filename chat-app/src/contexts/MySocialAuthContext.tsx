@@ -1,3 +1,4 @@
+import type { Keypair } from '@socialproof/myso/cryptography';
 import {
   createContext,
   useCallback,
@@ -126,7 +127,8 @@ function applyDevSigner(
 interface MySocialAuthContextValue {
   auth: MySocialAuth | null;
   session: Session | null;
-  keypair: Ed25519Keypair | null;
+  /** The account signer (ML-DSA-65 phrase member as the account), or a sign-in key. */
+  keypair: Keypair | null;
   isUsingDevMessengerSigner: boolean;
   walletOnlyBlocked: boolean;
   deriveKeyError: string | null;

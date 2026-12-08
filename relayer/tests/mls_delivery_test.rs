@@ -12,7 +12,7 @@ use axum::{
     Router,
 };
 use myso_crypto::{ed25519::Ed25519PrivateKey, MySoSigner};
-use myso_mls::{Device, DeviceCertificate, DeviceKeys, Processed};
+use myso_mls::{AuthorityKey, Device, DeviceCertificate, DeviceKeys, Processed};
 use myso_sdk_types::PersonalMessage;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -344,7 +344,7 @@ async fn key_packages_accept_v2_authority_certificates() {
     let app = app(&[&alice.address]);
     let keys = DeviceKeys::generate().unwrap();
     let mls_key = hex::encode(keys.public_key());
-    let authority = DeviceKeys::generate().unwrap();
+    let authority = AuthorityKey::from_seed(&[5u8; 32]).unwrap();
     let cert = DeviceCertificate::issue_v2(&authority, &alice.address, "v2", &mls_key, 1_700_000_000_000).unwrap();
     let dev = Device::from_keys(keys, &cert.to_identity()).unwrap();
     let kp = hex::encode(dev.key_package().unwrap());

@@ -31,14 +31,14 @@ bytes = "1.5"
 http-body-util = "0.1"
 
 # Published from https://github.com/The-Social-Proof-Foundation/myso-rust-sdk (not crates.io).
-myso-crypto = { git = "https://github.com/The-Social-Proof-Foundation/myso-rust-sdk.git", branch = "main", features = ["ed25519", "secp256k1", "secp256r1", "zklogin"] }
-myso-sdk-types = { git = "https://github.com/The-Social-Proof-Foundation/myso-rust-sdk.git", branch = "main", features = ["serde", "hash"] }
+myso-crypto = { git = "https://github.com/The-Social-Proof-Foundation/myso-rust-sdk.git", rev = "a9f2bad0c39739e79a153d10234da2a2a86a1300", features = ["ed25519", "secp256k1", "secp256r1", "zklogin", "mldsa65"] }
+myso-sdk-types = { git = "https://github.com/The-Social-Proof-Foundation/myso-rust-sdk.git", rev = "a9f2bad0c39739e79a153d10234da2a2a86a1300", features = ["serde", "hash"] }
 
 # Keep blake2 for any remaining address derivation if needed
 blake2 = { version = "0.10", features = ["std"] }
 
 # New dependencies for event subscription
-myso-rpc = { git = "https://github.com/The-Social-Proof-Foundation/myso-rust-sdk.git", branch = "main" }
+myso-rpc = { git = "https://github.com/The-Social-Proof-Foundation/myso-rust-sdk.git", rev = "a9f2bad0c39739e79a153d10234da2a2a86a1300" }
 bcs = "0.1"
 tokio-stream = "0.1"
 
@@ -75,4 +75,3 @@ tokio-stream = { version = "0.1", features = ["net"] }
 wiremock = "0.6"
 tokio-tungstenite = "0.24"
 futures-util = "0.3"
-

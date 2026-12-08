@@ -1,7 +1,8 @@
-//! MySo supports three signature schemes, each identified by a flag byte:
+//! Plain-key signature schemes accepted for request signing, each identified by a flag byte:
 //! - Ed25519 (flag 0x00): 32-byte public key, 64-byte signature
 //! - Secp256k1 (flag 0x01): 33-byte compressed public key, 64-byte signature
 //! - Secp256r1 (flag 0x02): 33-byte compressed public key, 64-byte signature
+//! - ML-DSA-65 (flag 0x07): 1952-byte public key, 3309-byte signature (post-quantum)
 
 use std::fmt;
 
@@ -13,6 +14,8 @@ pub enum SignatureScheme {
     Secp256k1,
 
     Secp256r1,
+
+    MlDsa65,
 }
 
 impl SignatureScheme {
@@ -21,6 +24,7 @@ impl SignatureScheme {
             0x00 => Some(SignatureScheme::Ed25519),
             0x01 => Some(SignatureScheme::Secp256k1),
             0x02 => Some(SignatureScheme::Secp256r1),
+            0x07 => Some(SignatureScheme::MlDsa65),
             _ => None,
         }
     }
@@ -31,6 +35,7 @@ impl SignatureScheme {
             SignatureScheme::Ed25519 => 0x00,
             SignatureScheme::Secp256k1 => 0x01,
             SignatureScheme::Secp256r1 => 0x02,
+            SignatureScheme::MlDsa65 => 0x07,
         }
     }
 
@@ -40,14 +45,17 @@ impl SignatureScheme {
             SignatureScheme::Ed25519 => 32,
             SignatureScheme::Secp256k1 => 33,
             SignatureScheme::Secp256r1 => 33,
+            SignatureScheme::MlDsa65 => 1952,
         }
     }
 
-    /// Returns the expected signature length in bytes.
-    /// All schemes use 64-byte signatures (r: 32 bytes, s: 32 bytes).
-    #[allow(dead_code)]
+    /// Returns the expected signature length in bytes: 64 for the classical schemes
+    /// (r: 32 bytes, s: 32 bytes), 3309 for ML-DSA-65.
     pub fn signature_length(&self) -> usize {
-        64
+        match self {
+            SignatureScheme::MlDsa65 => 3309,
+            _ => 64,
+        }
     }
 }
 
@@ -57,6 +65,7 @@ impl fmt::Display for SignatureScheme {
             SignatureScheme::Ed25519 => write!(f, "Ed25519"),
             SignatureScheme::Secp256k1 => write!(f, "Secp256k1"),
             SignatureScheme::Secp256r1 => write!(f, "Secp256r1"),
+            SignatureScheme::MlDsa65 => write!(f, "ML-DSA-65"),
         }
     }
 }

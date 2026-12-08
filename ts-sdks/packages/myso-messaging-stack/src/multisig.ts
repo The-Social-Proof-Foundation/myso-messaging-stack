@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Multisig senders (social accounts: 1-of-2 of {zkLogin, phrase Ed25519 key}).
+ * Multisig senders (social accounts: 1-of-2 of {zkLogin, phrase ML-DSA-65 key}).
  *
  * No single key derives a multisig address, so every check here is "the multisig public key
  * hashes to the sender, and one member signed", never "this key's own address is the sender".
@@ -11,7 +11,6 @@
 import { bcs } from '@socialproof/myso/bcs';
 import { parseSerializedSignature } from '@socialproof/myso/cryptography';
 import type { PublicKey } from '@socialproof/myso/cryptography';
-import { Ed25519PublicKey } from '@socialproof/myso/keypairs/ed25519';
 import { MultiSigPublicKey } from '@socialproof/myso/multisig';
 import { normalizeMySoAddress, toBase64 } from '@socialproof/myso/utils';
 import { publicKeyFromRawBytes } from '@socialproof/myso/verify';
@@ -21,15 +20,17 @@ import { parseZkLoginSignature } from '@socialproof/myso/zklogin';
 export const MULTISIG_FLAG = 0x03;
 export const MULTISIG_PUBLIC_KEY_HEX = '03';
 
-const ED25519_FLAG = 0x00;
 const ZKLOGIN_FLAG = 0x05;
 
-const KEY_LENGTH: Record<number, number> = { 0x00: 32, 0x01: 33, 0x02: 33 };
-const SCHEME: Record<number, 'ED25519' | 'Secp256k1' | 'Secp256r1'> = {
+const KEY_LENGTH: Record<number, number> = { 0x00: 32, 0x01: 33, 0x02: 33, 0x07: 1952 };
+const SCHEME: Record<number, 'ED25519' | 'Secp256k1' | 'Secp256r1' | 'MLDSA65'> = {
 	0x00: 'ED25519',
 	0x01: 'Secp256k1',
 	0x02: 'Secp256r1',
+	0x07: 'MLDSA65',
 };
+/** Member schemes whose key signs messages itself (not a zkLogin proof's ephemeral key). */
+const KEY_MEMBER_SCHEMES: Record<number, string> = { 0x00: 'ED25519', 0x07: 'MLDSA65' };
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
 	return a.length === b.length && a.every((v, i) => v === b[i]);
@@ -56,8 +57,8 @@ export interface MultisigMemberSignature {
 	index: number;
 	scheme: string;
 	/**
-	 * Compressed member signature: 64 raw bytes for a key; for zkLogin the serialized zkLogin
-	 * signature, flag `05` included.
+	 * Compressed member signature: the raw signature for a key (64 bytes Ed25519, 3309 ML-DSA-65);
+	 * for zkLogin the serialized zkLogin signature, flag `05` included.
 	 */
 	signature: Uint8Array;
 }
@@ -80,7 +81,7 @@ export function parseSingleMemberMultisig(serialized: string): MultisigMemberSig
 }
 
 /**
- * The raw 64-byte signature a multisig member made, which the relayer checks per-message
+ * The raw signature a multisig member made, which the relayer checks per-message
  * signatures with: the phrase key's signature, or a zkLogin member's ephemeral signature.
  */
 export function multisigMemberRawSignature(serialized: string): Uint8Array {
@@ -99,8 +100,8 @@ export function multisigMemberRawSignature(serialized: string): Uint8Array {
  * `03 || member index (u8) || signing key (flag || bytes) || BCS(MultiSigPublicKey)`.
  *
  * Passes when the multisig key hashes to `sender` and the message signature verifies under the
- * signing key. For an Ed25519 member the signing key must be that member's key, so the check is
- * fully local. For a zkLogin member it is the proof's ephemeral key the relayer checked: the same
+ * signing key. For a key member (ML-DSA-65 phrase key, or Ed25519) the signing key must be that
+ * member's key, so the check is fully local. For a zkLogin member it is the proof's ephemeral key the relayer checked: the same
  * trust as a `05` zkLogin sender.
  */
 export async function verifyMultisigStoredKey(
@@ -122,9 +123,10 @@ export async function verifyMultisigStoredKey(
 		const members = multisig.getPublicKeys();
 		const member = members[index];
 		if (!member || member.weight < multisig.getThreshold()) return false;
-		if (member.publicKey.flag() === ED25519_FLAG) {
-			if (flag !== ED25519_FLAG || !bytesEqual(member.publicKey.toRawBytes(), signingKey)) return false;
-		} else if (member.publicKey.flag() !== ZKLOGIN_FLAG) {
+		const memberFlag = member.publicKey.flag();
+		if (KEY_MEMBER_SCHEMES[memberFlag]) {
+			if (flag !== memberFlag || !bytesEqual(member.publicKey.toRawBytes(), signingKey)) return false;
+		} else if (memberFlag !== ZKLOGIN_FLAG) {
 			return false;
 		}
 
@@ -136,10 +138,11 @@ export async function verifyMultisigStoredKey(
 }
 
 /**
- * Local check of a serialized multisig over a personal message, for an Ed25519 member.
- * `null` when the signing member is zkLogin: check that through GraphQL `verifySignature`.
+ * Local check of a serialized multisig over a personal message, for a key member (ML-DSA-65
+ * phrase key, or Ed25519). `null` when the signing member is zkLogin: check that through GraphQL
+ * `verifySignature`.
  */
-export async function verifyMultisigEd25519Member(
+export async function verifyMultisigKeyMember(
 	message: Uint8Array,
 	serialized: string,
 	address: string,
@@ -154,11 +157,15 @@ export async function verifyMultisigEd25519Member(
 	const entry = member.publicKey.getPublicKeys()[member.index];
 	if (!entry || entry.weight < member.publicKey.getThreshold()) return false;
 	if (member.scheme === 'ZkLogin' && entry.publicKey.flag() === ZKLOGIN_FLAG) return null;
-	if (member.scheme !== 'ED25519' || entry.publicKey.flag() !== ED25519_FLAG) return false;
+	const scheme = KEY_MEMBER_SCHEMES[entry.publicKey.flag()];
+	if (!scheme || member.scheme !== scheme) return false;
 	try {
-		return await new Ed25519PublicKey(entry.publicKey.toRawBytes()).verifyPersonalMessage(message, member.signature);
+		return await entry.publicKey.verifyPersonalMessage(message, member.signature);
 	} catch {
 		return false;
 	}
 }
+
+/** @deprecated Use {@link verifyMultisigKeyMember}, which also checks ML-DSA-65 phrase members. */
+export const verifyMultisigEd25519Member = verifyMultisigKeyMember;
 

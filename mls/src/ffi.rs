@@ -50,18 +50,18 @@ impl MlsDeviceKeys {
     }
 }
 
-/// Issue a v2 device certificate signed by `authority`; returns its JSON (the MLS identity).
+/// Issue a v2 device certificate signed by the ML-DSA-65 authority key with this 32-byte seed;
+/// returns its JSON (the MLS identity).
 #[uniffi::export]
 pub fn mls_issue_certificate_v2(
-    authority: Arc<MlsDeviceKeys>,
+    authority_seed: Vec<u8>,
     wallet: String,
     device_id: String,
     mls_key_hex: String,
     issued_at_ms: i64,
 ) -> R<String> {
-    let guard = authority.0.lock().map_err(poisoned)?;
-    let keys = guard.as_ref().ok_or(FfiMlsError::Failed { message: "keys consumed".into() })?;
-    let cert = crate::DeviceCertificate::issue_v2(keys, &wallet, &device_id, &mls_key_hex, issued_at_ms)?;
+    let authority = crate::AuthorityKey::from_seed(&authority_seed)?;
+    let cert = crate::DeviceCertificate::issue_v2(&authority, &wallet, &device_id, &mls_key_hex, issued_at_ms)?;
     serde_json::to_string(&cert).map_err(|e| FfiMlsError::Failed { message: e.to_string() })
 }
 

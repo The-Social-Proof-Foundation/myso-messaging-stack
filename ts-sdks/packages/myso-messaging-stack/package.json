@@ -1,6 +1,6 @@
 {
 	"name": "@socialproof/myso-messaging-stack",
-	"version": "0.3.4",
+	"version": "0.4.0",
 	"private": false,
 	"description": "Permissioned Messaging Groups",
 	"license": "Apache-2.0",
@@ -55,7 +55,7 @@
 		"@socialproof/bcs": "^0.0.2",
 		"@socialproof/codegen": "^0.0.4",
 		"@socialproof/mydata": "^0.0.4",
-		"@socialproof/myso": "^0.0.4",
+		"@socialproof/myso": "0.1.1",
 		"@socialproof/myso-groups": "^0.0.1",
 		"@types/node": "^25.0.3",
 		"testcontainers": "^11.13.0",
@@ -65,7 +65,7 @@
 	"peerDependencies": {
 		"@socialproof/bcs": "^0.0.2",
 		"@socialproof/mydata": "^0.0.4",
-		"@socialproof/myso": "^0.0.4",
+		"@socialproof/myso": "^0.1.1",
 		"@socialproof/myso-groups": "^0.0.1"
 	},
 	"dependencies": {

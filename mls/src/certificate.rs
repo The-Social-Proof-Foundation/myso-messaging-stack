@@ -7,7 +7,7 @@
 //!   `myso-mls-device-v1:{wallet}:{device_id}:{mls_key_hex}:{issued_at_ms}`. Verified by the
 //!   platform (ed25519 locally, zkLogin via a fullnode). A zkLogin v1 certificate can't be checked
 //!   once its proof is past `max_epoch`, which is why v2 exists.
-//! - **v2** (authority-signed, renewable): the device's long-lived *authority key* (ed25519),
+//! - **v2** (authority-signed, renewable): the device's long-lived *authority key* (ML-DSA-65),
 //!   registered on-chain in `messaging::mls_device_registry` by the account, signs
 //!   `myso-mls-device-v2:{wallet}:{device_id}:{mls_key_hex}:{issued_at_ms}:{authority_key_hex}`.
 //!   The device renews it on its own (no account signature, no new zkLogin proof). Valid iff the
@@ -16,8 +16,6 @@
 //!
 //! This crate checks structure, the v2 signature, and that the certificate names the leaf's key.
 
-use openmls::prelude::{OpenMlsCrypto, OpenMlsProvider, SignatureScheme};
-use openmls_rust_crypto::OpenMlsRustCrypto;
 use serde::{Deserialize, Serialize};
 
 pub const CERTIFICATE_VERSION: u8 = 1;
@@ -34,12 +32,12 @@ pub struct DeviceCertificate {
     /// Hex of the device's MLS (Ed25519) signature public key.
     pub mls_key: String,
     pub issued_at_ms: i64,
-    /// v1: wallet signature (request-auth hex). v2: hex ed25519 signature by `authority_key`.
+    /// v1: wallet signature (request-auth hex). v2: hex ML-DSA-65 signature by `authority_key`.
     pub sig: String,
     /// v1: flagged hex (`00…` ed25519), `05` (zkLogin) or `03` (multisig social account).
     /// v2: [`AUTHORITY_SIGNER`].
     pub signer_key: String,
-    /// v2 only: hex ed25519 authority public key (registered on-chain).
+    /// v2 only: hex ML-DSA-65 authority public key (registered on-chain).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authority_key: Option<String>,
 }
@@ -89,7 +87,7 @@ impl DeviceCertificate {
 
     /// Issue a v2 certificate: the device's authority key signs its MLS key.
     pub fn issue_v2(
-        authority: &crate::DeviceKeys,
+        authority: &crate::AuthorityKey,
         wallet: &str,
         device_id: &str,
         mls_key_hex: &str,
@@ -121,13 +119,7 @@ impl DeviceCertificate {
         let (Ok(key), Ok(sig)) = (hex::decode(norm_hex(authority)), hex::decode(norm_hex(&self.sig))) else {
             return false;
         };
-        if key.len() != 32 || sig.len() != 64 {
-            return false;
-        }
-        OpenMlsRustCrypto::default()
-            .crypto()
-            .verify_signature(SignatureScheme::ED25519, self.signed_canonical().as_bytes(), &key, &sig)
-            .is_ok()
+        crate::authority::verify_authority_signature(&key, self.signed_canonical().as_bytes(), &sig)
     }
 
     pub fn to_identity(&self) -> Vec<u8> {

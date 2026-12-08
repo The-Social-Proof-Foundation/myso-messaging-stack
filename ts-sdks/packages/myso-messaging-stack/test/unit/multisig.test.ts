@@ -169,3 +169,36 @@ describe('multisig MLS certificates', () => {
 		await expect(createCertificateVerifier(canonical)(cert)).resolves.toBe('unknown');
 	});
 });
+
+describe('social account sender with an ML-DSA-65 phrase member', async () => {
+	const { MLDSA65Keypair } = await import('@socialproof/myso/keypairs/mldsa65');
+	const phrase = MLDSA65Keypair.deriveKeypair(
+		'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about',
+		"m/94'/6976'/0'/0'/0'",
+	);
+	const account = MultiSigPublicKey.fromPublicKeys({
+		threshold: 1,
+		publicKeys: [
+			{ publicKey: toZkLoginPublicIdentifier(SEED, ISS, { legacyAddress: false }), weight: 1 },
+			{ publicKey: phrase.getPublicKey(), weight: 1 },
+		],
+	});
+	const signer = new MultiSigSigner(account, [phrase]);
+	const address = account.toMySoAddress();
+
+	it('per-message signature is the 3309-byte member signature and passes the 03 check', async () => {
+		const signature = await signMessageContent(signer, message);
+		expect(fromHex(signature)).toHaveLength(3309);
+		const publicKey = toHex(storedKey(1, phrase.getPublicKey().toMySoBytes(), account));
+		await expect(verifyMessageSender({ ...message, senderAddress: address, signature, publicKey })).resolves.toBe(true);
+		await expect(
+			verifyMessageSender({ ...message, encryptedText: new Uint8Array([9]), senderAddress: address, signature, publicKey }),
+		).resolves.toBe(false);
+		// Another ML-DSA key is not the member.
+		const other = MLDSA65Keypair.fromSecretKey(new Uint8Array(32).fill(2));
+		const otherKey = toHex(storedKey(1, other.getPublicKey().toMySoBytes(), account));
+		await expect(
+			verifyMessageSender({ ...message, senderAddress: address, signature, publicKey: otherKey }),
+		).resolves.toBe(false);
+	});
+});

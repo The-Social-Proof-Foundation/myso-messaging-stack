@@ -1,8 +1,8 @@
-//! Signature verification and MySo address derivation
-//! Supports all three MySo signature schemes:
+//! Signature verification and MySo address derivation for the plain-key schemes:
 //! - Ed25519 (flag 0x00): 32-byte public key
 //! - Secp256k1 (flag 0x01): 33-byte compressed public key
 //! - Secp256r1 (flag 0x02): 33-byte compressed public key
+//! - ML-DSA-65 (flag 0x07): 1952-byte public key
 
 use blake2::{digest::consts::U32, Blake2b, Digest};
 use std::borrow::Cow;
@@ -40,9 +40,11 @@ pub fn verify_signature(
     public_key_bytes: &[u8],
     scheme: SignatureScheme,
 ) -> Result<(), AuthError> {
-    if signature_bytes.len() != 64 {
+    if signature_bytes.len() != scheme.signature_length() {
         return Err(AuthError::InvalidSignatureFormat(format!(
-            "Expected 64 bytes, got {}",
+            "Expected {} bytes for {}, got {}",
+            scheme.signature_length(),
+            scheme,
             signature_bytes.len()
         )));
     }
@@ -57,7 +59,7 @@ pub fn verify_signature(
         )));
     }
 
-    let mut serialized_sig = Vec::with_capacity(1 + 64 + expected_len);
+    let mut serialized_sig = Vec::with_capacity(1 + signature_bytes.len() + expected_len);
     serialized_sig.push(scheme.flag());
     serialized_sig.extend_from_slice(signature_bytes);
     serialized_sig.extend_from_slice(public_key_bytes);
@@ -355,5 +357,31 @@ mod tests {
 
         assert!(validate_timestamp(now - 600, ttl).is_err());
         assert!(validate_timestamp(now + 600, ttl).is_err());
+    }
+
+    #[test]
+    fn test_verify_signature_mldsa65() {
+        use myso_crypto::mldsa65::MlDsa65PrivateKey;
+        use myso_crypto::MySoRandomizedSigner;
+        use myso_sdk_types::SimpleSignature;
+
+        let key = MlDsa65PrivateKey::new([5; 32]);
+        let message = b"relayer request";
+        let UserSignature::Simple(SimpleSignature::MlDsa65 { signature, public_key }) = key
+            .sign_personal_message_with_rng(
+                &mut rand::thread_rng(),
+                &PersonalMessage(Cow::Borrowed(message)),
+            )
+            .unwrap()
+        else {
+            panic!("ml-dsa-65 key signs ml-dsa-65");
+        };
+        verify_signature(message, signature.inner(), public_key.inner(), SignatureScheme::MlDsa65)
+            .unwrap();
+        assert!(verify_signature(b"other", signature.inner(), public_key.inner(), SignatureScheme::MlDsa65).is_err());
+        assert!(verify_signature(message, &[0; 64], public_key.inner(), SignatureScheme::MlDsa65).is_err());
+
+        let address = derive_myso_address(public_key.inner(), SignatureScheme::MlDsa65).unwrap();
+        assert_eq!(address, public_key.derive_address().to_string());
     }
 }

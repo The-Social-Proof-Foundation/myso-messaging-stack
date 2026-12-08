@@ -14,7 +14,7 @@ import { Ed25519PublicKey } from '@socialproof/myso/keypairs/ed25519';
 import { fromHex, toHex } from '@socialproof/myso/utils';
 import { computeZkLoginAddressFromSeed, parseZkLoginSignature } from '@socialproof/myso/zklogin';
 
-import { MULTISIG_PUBLIC_KEY_HEX, parseSingleMemberMultisig, verifyMultisigEd25519Member } from '../multisig.js';
+import { MULTISIG_PUBLIC_KEY_HEX, parseSingleMemberMultisig, verifyMultisigKeyMember } from '../multisig.js';
 import { registryKeyIsValid, type MlsDeviceRecord, type MlsDeviceRegistryReader } from './registry.js';
 import type { MlsCertificateStatus, MlsDeviceCertificate, MlsStateStore } from './types.js';
 
@@ -156,7 +156,7 @@ async function verifyMultisig(
 	} catch {
 		return 'invalid';
 	}
-	const local = await verifyMultisigEd25519Member(message, serialized, cert.wallet);
+	const local = await verifyMultisigKeyMember(message, serialized, cert.wallet);
 	if (local !== null) return local ? 'valid' : 'invalid';
 	if (!options.verifyZkLogin) return 'unknown';
 	let success: boolean;
