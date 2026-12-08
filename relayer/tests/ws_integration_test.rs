@@ -166,7 +166,9 @@ async fn ws_delivers_full_encrypted_wire_payload() {
     let (mut ws, _) = connect_async(&ws_url).await.expect("ws connect");
     let ws_task = tokio::spawn(async move {
         tokio::time::timeout(Duration::from_secs(5), async {
-            while let Some(Ok(Message::Text(text))) = ws.next().await {
+            while let Some(Ok(message)) = ws.next().await {
+                // Keepalive pings arrive between data frames.
+                let Message::Text(text) = message else { continue };
                 let frame: Value = serde_json::from_str(&text).expect("json frame");
                 if frame.get("type").and_then(|v| v.as_str()) == Some("message.created") {
                     let message = frame.get("message").expect("message field");

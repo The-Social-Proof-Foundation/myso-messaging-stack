@@ -2,10 +2,9 @@
 //! group activity, read-state CAS).
 //! Run with: DATABASE_URL=postgres://... cargo test --test storage_postgres_test -- --ignored
 
-use chrono::Utc;
 use messaging_relayer::models::{Message, PaidEscrowRecord};
 use messaging_relayer::storage::{
-    create_postgres_storage, PutUserReadStateResult, StorageAdapter, StorageError,
+    create_postgres_storage, PutUserReadStateResult, StorageError,
 };
 use uuid::Uuid;
 

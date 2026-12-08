@@ -5,11 +5,15 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 
+mod support;
+
 use myso_rpc::proto::myso::rpc::v2::{
+    ledger_service_server::LedgerServiceServer,
     subscription_service_server::{SubscriptionService, SubscriptionServiceServer},
     Bcs, Checkpoint, Event, ExecutedTransaction, SubscribeCheckpointsRequest,
     SubscribeCheckpointsResponse, TransactionEvents,
 };
+use support::sync_harness::EmptyLedgerService;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -131,6 +135,7 @@ async fn start_mock_server(checkpoints: Vec<SubscribeCheckpointsResponse>) -> So
     tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(SubscriptionServiceServer::new(service))
+            .add_service(LedgerServiceServer::new(EmptyLedgerService))
             .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
             .await
             .unwrap();

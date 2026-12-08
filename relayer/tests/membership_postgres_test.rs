@@ -2,7 +2,7 @@
 //! Run with: DATABASE_URL=postgres://... cargo test --test membership_postgres_test -- --ignored
 
 use messaging_relayer::auth::{
-    create_membership_store_async, MembershipStore, MembershipStoreType, MessagingPermission,
+    create_membership_store_async, MembershipStoreType, MessagingPermission,
 };
 
 #[tokio::test]

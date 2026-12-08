@@ -15,8 +15,13 @@ use messaging_relayer::storage::{
     InMemoryStorage, InMemoryWorkflowStore, NoOpAgentGroupStore, StorageAdapter, WorkflowStore,
 };
 use myso_rpc::proto::myso::rpc::v2::{
+    ledger_service_server::{LedgerService, LedgerServiceServer},
     subscription_service_server::{SubscriptionService, SubscriptionServiceServer},
-    Bcs, Checkpoint, Event, ExecutedTransaction, SubscribeCheckpointsRequest,
+    BatchGetObjectsRequest, BatchGetObjectsResponse, BatchGetTransactionsRequest,
+    BatchGetTransactionsResponse, Bcs, Checkpoint, Event, ExecutedTransaction,
+    GetCheckpointRequest, GetCheckpointResponse, GetEpochRequest, GetEpochResponse,
+    GetObjectRequest, GetObjectResponse, GetServiceInfoRequest, GetServiceInfoResponse,
+    GetTransactionRequest, GetTransactionResponse, SubscribeCheckpointsRequest,
     SubscribeCheckpointsResponse, TransactionEvents,
 };
 use tokio::sync::mpsc;
@@ -129,6 +134,62 @@ impl SubscriptionService for MockSubscriptionService {
     }
 }
 
+/// The ledger the service reads on a cold start to replay checkpoints behind the stream tip.
+/// It has no checkpoints, so startup catch-up is a no-op and only the streamed ones apply.
+pub struct EmptyLedgerService;
+
+#[tonic::async_trait]
+impl LedgerService for EmptyLedgerService {
+    async fn get_service_info(
+        &self,
+        _request: Request<GetServiceInfoRequest>,
+    ) -> Result<Response<GetServiceInfoResponse>, Status> {
+        Err(Status::unimplemented("not used by membership sync"))
+    }
+
+    async fn get_object(
+        &self,
+        _request: Request<GetObjectRequest>,
+    ) -> Result<Response<GetObjectResponse>, Status> {
+        Err(Status::unimplemented("not used by membership sync"))
+    }
+
+    async fn batch_get_objects(
+        &self,
+        _request: Request<BatchGetObjectsRequest>,
+    ) -> Result<Response<BatchGetObjectsResponse>, Status> {
+        Err(Status::unimplemented("not used by membership sync"))
+    }
+
+    async fn get_transaction(
+        &self,
+        _request: Request<GetTransactionRequest>,
+    ) -> Result<Response<GetTransactionResponse>, Status> {
+        Err(Status::unimplemented("not used by membership sync"))
+    }
+
+    async fn batch_get_transactions(
+        &self,
+        _request: Request<BatchGetTransactionsRequest>,
+    ) -> Result<Response<BatchGetTransactionsResponse>, Status> {
+        Err(Status::unimplemented("not used by membership sync"))
+    }
+
+    async fn get_checkpoint(
+        &self,
+        _request: Request<GetCheckpointRequest>,
+    ) -> Result<Response<GetCheckpointResponse>, Status> {
+        Ok(Response::new(GetCheckpointResponse::default()))
+    }
+
+    async fn get_epoch(
+        &self,
+        _request: Request<GetEpochRequest>,
+    ) -> Result<Response<GetEpochResponse>, Status> {
+        Err(Status::unimplemented("not used by membership sync"))
+    }
+}
+
 pub async fn start_mock_server(checkpoints: Vec<SubscribeCheckpointsResponse>) -> SocketAddr {
     let service = MockSubscriptionService { checkpoints };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -136,6 +197,7 @@ pub async fn start_mock_server(checkpoints: Vec<SubscribeCheckpointsResponse>) -
     tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(SubscriptionServiceServer::new(service))
+            .add_service(LedgerServiceServer::new(EmptyLedgerService))
             .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
             .await
             .unwrap();
