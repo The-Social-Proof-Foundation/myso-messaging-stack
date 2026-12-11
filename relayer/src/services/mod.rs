@@ -4,6 +4,7 @@
 //! - `membership_sync`: Subscribes to MySo checkpoints and syncs membership cache
 //! - `file_storage_sync`: Re-exports [`crate::archive::ArchiveSyncService`]
 
+pub mod account_age;
 pub mod agent_group_detector;
 pub mod mls_store;
 pub mod attribution_verify;
@@ -15,6 +16,10 @@ pub mod message_gate;
 pub mod messaging_config;
 pub mod file_storage_sync;
 pub mod presence_sync;
+pub mod public_groups;
+pub mod public_limits;
+pub mod public_online;
+pub mod public_push;
 pub mod notification_push_store;
 pub mod push;
 pub mod realtime;

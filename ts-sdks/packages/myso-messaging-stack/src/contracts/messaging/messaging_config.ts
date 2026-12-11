@@ -8,12 +8,6 @@ import { MoveStruct, normalizeMoveArguments, type RawTransactionArgument } from 
 import { bcs } from '@socialproof/myso/bcs';
 import { type Transaction } from '@socialproof/myso/transactions';
 const $moduleName = '@local-pkg/messaging::messaging_config';
-export const MessagingAdminCap = new MoveStruct({
-	name: `${$moduleName}::MessagingAdminCap`,
-	fields: {
-		id: bcs.Address,
-	},
-});
 export const MessagingConfig = new MoveStruct({
 	name: `${$moduleName}::MessagingConfig`,
 	fields: {

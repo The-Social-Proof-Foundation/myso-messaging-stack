@@ -27,7 +27,7 @@ pub use membership::{
     MembershipError, MembershipStore, MembershipStoreType,
 };
 pub use internal_sync::{internal_sync_middleware, InternalSyncState};
-pub use middleware::{auth_middleware, AuthState};
+pub use middleware::{auth_middleware, signed_request_middleware, AuthState};
 pub use wallet_middleware::wallet_auth_middleware;
 pub use permissions::MessagingPermission;
 pub use types::AuthContext;

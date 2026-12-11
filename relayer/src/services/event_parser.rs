@@ -1206,6 +1206,276 @@ fn parse_member_removed(bcs_bytes: &[u8]) -> Option<GroupsEvent> {
     Some(GroupsEvent::MemberRemoved { group_id, member })
 }
 
+// === Public groups ===
+
+/// Chain events that drive the public-group mirror (`public_group`, handle registry, metadata,
+/// and `PermissionsAdmin` grants on messaging groups).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PublicGroupChainEvent {
+    Created {
+        group_id: String,
+        creator: String,
+        name: String,
+        uuid: String,
+    },
+    Joined {
+        group_id: String,
+        member: String,
+        member_count: u64,
+    },
+    Left {
+        group_id: String,
+        member: String,
+        member_count: u64,
+    },
+    Banned {
+        group_id: String,
+        member: String,
+    },
+    ModeratorUpdated {
+        group_id: String,
+        member: String,
+        is_moderator: bool,
+    },
+    ConfigUpdated {
+        group_id: String,
+        join_mode: u8,
+        slow_mode_secs: u32,
+        posting_mode: u8,
+        member_cap: u64,
+    },
+    HandleSet {
+        group_id: String,
+        handle: String,
+    },
+    HandleCleared {
+        group_id: String,
+    },
+    NameUpdated {
+        group_id: String,
+        name: String,
+    },
+    DataUpdated {
+        group_id: String,
+        key: String,
+        value: Option<String>,
+    },
+    AdminGranted {
+        group_id: String,
+        member: String,
+    },
+    AdminRevoked {
+        group_id: String,
+        member: String,
+    },
+}
+
+impl PublicGroupChainEvent {
+    pub fn group_id(&self) -> &str {
+        match self {
+            Self::Created { group_id, .. }
+            | Self::Joined { group_id, .. }
+            | Self::Left { group_id, .. }
+            | Self::Banned { group_id, .. }
+            | Self::ModeratorUpdated { group_id, .. }
+            | Self::ConfigUpdated { group_id, .. }
+            | Self::HandleSet { group_id, .. }
+            | Self::HandleCleared { group_id }
+            | Self::NameUpdated { group_id, .. }
+            | Self::DataUpdated { group_id, .. }
+            | Self::AdminGranted { group_id, .. }
+            | Self::AdminRevoked { group_id, .. } => group_id,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct BcsPublicGroupCreated {
+    group_id: BcsMoveObjectId,
+    creator: [u8; 32],
+    name: String,
+    uuid: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BcsPublicGroupMembership {
+    group_id: BcsMoveObjectId,
+    member: [u8; 32],
+    member_count: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct BcsPublicGroupBanned {
+    group_id: BcsMoveObjectId,
+    member: [u8; 32],
+    _until_ms: u64,
+    _by: [u8; 32],
+}
+
+#[derive(Debug, Deserialize)]
+struct BcsPublicGroupModeratorUpdated {
+    group_id: BcsMoveObjectId,
+    member: [u8; 32],
+    is_moderator: bool,
+    _by: [u8; 32],
+}
+
+#[derive(Debug, Deserialize)]
+struct BcsPublicGroupConfigUpdated {
+    group_id: BcsMoveObjectId,
+    join_mode: u8,
+    slow_mode_secs: u32,
+    posting_mode: u8,
+    member_cap: u64,
+    _by: [u8; 32],
+}
+
+#[derive(Debug, Deserialize)]
+struct BcsGroupHandle {
+    group_id: BcsMoveObjectId,
+    handle: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BcsGroupNameUpdated {
+    group_id: BcsMoveObjectId,
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BcsGroupDataUpdated {
+    group_id: BcsMoveObjectId,
+    key: String,
+    value: Option<String>,
+}
+
+fn decode<T: serde::de::DeserializeOwned>(bcs_bytes: &[u8], name: &str) -> Option<T> {
+    bcs::from_bytes(bcs_bytes)
+        .map_err(|e| warn!("Failed to parse {name} BCS: {e}"))
+        .ok()
+}
+
+/// Parses a public-group-related event. Messaging-package events come from `public_group`,
+/// `group_handle_registry` and `messaging`; admin grants come from the groups package.
+pub fn parse_public_group_event(
+    event: &Event,
+    messaging_package_id: &str,
+    groups_package_id: &str,
+) -> Option<PublicGroupChainEvent> {
+    let event_type = event.event_type.as_ref()?;
+    let bcs_bytes = event.contents.as_ref()?.value.as_ref()?;
+
+    let granted = event_type.contains("::PermissionsGranted<");
+    if (granted || event_type.contains("::PermissionsRevoked<"))
+        && is_groups_package_event(event_type, groups_package_id)
+    {
+        if !is_messaging_witness_event(event_type) {
+            return None;
+        }
+        let data: PermissionsEventBcs = decode(bcs_bytes, "Permissions")?;
+        if !data.permissions.iter().any(|p| p.name.ends_with("::PermissionsAdmin")) {
+            return None;
+        }
+        let group_id = format_address(data.group_id);
+        let member = format_address(data.member);
+        return Some(if granted {
+            PublicGroupChainEvent::AdminGranted { group_id, member }
+        } else {
+            PublicGroupChainEvent::AdminRevoked { group_id, member }
+        });
+    }
+
+    if !is_event_from_package(event_type, messaging_package_id) {
+        return None;
+    }
+    // `<package>::<module>::<Name>`, generics excluded.
+    let mut parts = event_type.split('<').next()?.rsplit("::");
+    let name = parts.next()?;
+    let module = parts.next()?;
+
+    match (module, name) {
+        ("public_group", "PublicGroupCreated") => {
+            let d: BcsPublicGroupCreated = decode(bcs_bytes, name)?;
+            Some(PublicGroupChainEvent::Created {
+                group_id: format_object_id(&d.group_id),
+                creator: format_address(d.creator),
+                name: d.name,
+                uuid: d.uuid,
+            })
+        }
+        ("public_group", "PublicGroupJoined") => {
+            let d: BcsPublicGroupMembership = decode(bcs_bytes, name)?;
+            Some(PublicGroupChainEvent::Joined {
+                group_id: format_object_id(&d.group_id),
+                member: format_address(d.member),
+                member_count: d.member_count,
+            })
+        }
+        ("public_group", "PublicGroupLeft") => {
+            let d: BcsPublicGroupMembership = decode(bcs_bytes, name)?;
+            Some(PublicGroupChainEvent::Left {
+                group_id: format_object_id(&d.group_id),
+                member: format_address(d.member),
+                member_count: d.member_count,
+            })
+        }
+        ("public_group", "PublicGroupMemberBanned") => {
+            let d: BcsPublicGroupBanned = decode(bcs_bytes, name)?;
+            Some(PublicGroupChainEvent::Banned {
+                group_id: format_object_id(&d.group_id),
+                member: format_address(d.member),
+            })
+        }
+        ("public_group", "PublicGroupModeratorUpdated") => {
+            let d: BcsPublicGroupModeratorUpdated = decode(bcs_bytes, name)?;
+            Some(PublicGroupChainEvent::ModeratorUpdated {
+                group_id: format_object_id(&d.group_id),
+                member: format_address(d.member),
+                is_moderator: d.is_moderator,
+            })
+        }
+        ("public_group", "PublicGroupConfigUpdated") => {
+            let d: BcsPublicGroupConfigUpdated = decode(bcs_bytes, name)?;
+            Some(PublicGroupChainEvent::ConfigUpdated {
+                group_id: format_object_id(&d.group_id),
+                join_mode: d.join_mode,
+                slow_mode_secs: d.slow_mode_secs,
+                posting_mode: d.posting_mode,
+                member_cap: d.member_cap,
+            })
+        }
+        ("group_handle_registry", "GroupHandleSet") => {
+            let d: BcsGroupHandle = decode(bcs_bytes, name)?;
+            Some(PublicGroupChainEvent::HandleSet {
+                group_id: format_object_id(&d.group_id),
+                handle: d.handle,
+            })
+        }
+        ("group_handle_registry", "GroupHandleCleared") => {
+            let d: BcsGroupHandle = decode(bcs_bytes, name)?;
+            Some(PublicGroupChainEvent::HandleCleared {
+                group_id: format_object_id(&d.group_id),
+            })
+        }
+        ("messaging", "GroupNameUpdated") => {
+            let d: BcsGroupNameUpdated = decode(bcs_bytes, name)?;
+            Some(PublicGroupChainEvent::NameUpdated {
+                group_id: format_object_id(&d.group_id),
+                name: d.name,
+            })
+        }
+        ("messaging", "GroupDataUpdated") => {
+            let d: BcsGroupDataUpdated = decode(bcs_bytes, name)?;
+            Some(PublicGroupChainEvent::DataUpdated {
+                group_id: format_object_id(&d.group_id),
+                key: d.key,
+                value: d.value,
+            })
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1234,6 +1504,127 @@ mod tests {
     struct BcsGroupCreated {
         group_id: BcsMoveObjectId,
         creator: [u8; 32],
+    }
+
+    fn event(event_type: &str, bcs_bytes: Vec<u8>) -> Event {
+        let mut contents = myso_rpc::proto::myso::rpc::v2::Bcs::default();
+        contents.value = Some(bcs_bytes.into());
+        let mut event = Event::default();
+        event.event_type = Some(event_type.to_string());
+        event.contents = Some(contents);
+        event
+    }
+
+    #[test]
+    fn parses_public_group_created_and_config() {
+        #[derive(serde::Serialize)]
+        struct Created {
+            group_id: BcsMoveObjectId,
+            creator: [u8; 32],
+            name: String,
+            uuid: String,
+        }
+        #[derive(serde::Serialize)]
+        struct Config {
+            group_id: BcsMoveObjectId,
+            join_mode: u8,
+            slow_mode_secs: u32,
+            posting_mode: u8,
+            member_cap: u64,
+            by: [u8; 32],
+        }
+        let created = event(
+            "0xe110::public_group::PublicGroupCreated",
+            bcs::to_bytes(&Created {
+                group_id: BcsMoveObjectId { bytes: [7; 32] },
+                creator: [1; 32],
+                name: "Room".into(),
+                uuid: "u".into(),
+            })
+            .unwrap(),
+        );
+        assert_eq!(
+            parse_public_group_event(&created, "0xe110", "0x2"),
+            Some(PublicGroupChainEvent::Created {
+                group_id: format!("0x{}", hex::encode([7u8; 32])),
+                creator: format!("0x{}", hex::encode([1u8; 32])),
+                name: "Room".into(),
+                uuid: "u".into(),
+            })
+        );
+        assert_eq!(parse_public_group_event(&created, "0xbeef", "0x2"), None);
+
+        let config = event(
+            "0xe110::public_group::PublicGroupConfigUpdated",
+            bcs::to_bytes(&Config {
+                group_id: BcsMoveObjectId { bytes: [7; 32] },
+                join_mode: 2,
+                slow_mode_secs: 30,
+                posting_mode: 1,
+                member_cap: 100,
+                by: [1; 32],
+            })
+            .unwrap(),
+        );
+        assert!(matches!(
+            parse_public_group_event(&config, "0xe110", "0x2"),
+            Some(PublicGroupChainEvent::ConfigUpdated { join_mode: 2, slow_mode_secs: 30, posting_mode: 1, member_cap: 100, .. })
+        ));
+    }
+
+    #[test]
+    fn parses_group_data_removal_and_admin_grants() {
+        #[derive(serde::Serialize)]
+        struct Data {
+            group_id: BcsMoveObjectId,
+            key: String,
+            value: Option<String>,
+        }
+        let data = event(
+            "0xe110::messaging::GroupDataUpdated",
+            bcs::to_bytes(&Data {
+                group_id: BcsMoveObjectId { bytes: [7; 32] },
+                key: "rules".into(),
+                value: None,
+            })
+            .unwrap(),
+        );
+        assert!(matches!(
+            parse_public_group_event(&data, "0xe110", "0x2"),
+            Some(PublicGroupChainEvent::DataUpdated { value: None, .. })
+        ));
+
+        #[derive(serde::Serialize)]
+        struct TypeName {
+            name: String,
+        }
+        #[derive(serde::Serialize)]
+        struct Perms {
+            group_id: [u8; 32],
+            member: [u8; 32],
+            permissions: Vec<TypeName>,
+        }
+        let bytes = |name: &str| {
+            bcs::to_bytes(&Perms {
+                group_id: [7; 32],
+                member: [2; 32],
+                permissions: vec![TypeName { name: name.into() }],
+            })
+            .unwrap()
+        };
+        let admin = event(
+            "0x2::permissioned_group::PermissionsGranted<0xe110::messaging::Messaging>",
+            bytes("0x2::permissioned_group::PermissionsAdmin"),
+        );
+        assert!(matches!(
+            parse_public_group_event(&admin, "0xe110", "0x2"),
+            Some(PublicGroupChainEvent::AdminGranted { .. })
+        ));
+        let sender = event(
+            "0x2::permissioned_group::PermissionsGranted<0xe110::messaging::Messaging>",
+            bytes("0xe110::messaging::MessagingSender"),
+        );
+        assert_eq!(parse_public_group_event(&sender, "0xe110", "0x2"), None);
     }
 
     #[test]

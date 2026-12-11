@@ -74,12 +74,23 @@ pub(crate) fn store_notification_envelopes(
     Ok(())
 }
 
+/// Public groups take plain-text, ML-DSA-65-signed messages on their own endpoint.
+fn reject_public_group(state: &AppState, group_id: &str) -> Result<(), ApiError> {
+    if state.public_groups.is_public(group_id) {
+        return Err(ApiError::BadRequest(
+            "This is a public group: post with POST /v1/public-messages".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// POST /messages - Create a new message
 pub async fn create_message(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Json(req): Json<CreateMessageRequest>,
 ) -> Result<(StatusCode, Json<CreateMessageResponse>), ApiError> {
+    reject_public_group(&state, &req.group_id)?;
     // Decode hex-encoded encrypted text
     let encrypted_msg = hex::decode(&req.encrypted_text)
         .map_err(|e| ApiError::BadRequest(format!("Invalid hex in encrypted_text: {}", e)))?;
@@ -630,6 +641,7 @@ pub async fn update_message(
     Extension(auth): Extension<AuthContext>,
     Json(req): Json<UpdateMessageRequest>,
 ) -> Result<Json<EmptyResponse>, ApiError> {
+    reject_public_group(&state, &req.group_id)?;
     // Fetch existing message to verify ownership and group membership
     let existing_message = state.storage.get_message(req.message_id).await?;
 

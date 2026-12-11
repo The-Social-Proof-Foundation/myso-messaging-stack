@@ -1,6 +1,6 @@
 import {describe, expect, it} from 'vitest';
 import {deriveMySoAddressFromPublicKey} from '@socialproof/memory/account';
-import {Ed25519Keypair} from '@socialproof/myso/keypairs/ed25519';
+import {MLDSA65Keypair} from '@socialproof/myso/keypairs/mldsa65';
 
 import {
   agentDerivedAddress,
@@ -8,8 +8,8 @@ import {
   findAgentKeypair,
 } from './legacy-agent-keys';
 
-const HUMAN = Ed25519Keypair.fromSecretKey(new Uint8Array(32).fill(7));
-const OTHER_HUMAN = Ed25519Keypair.fromSecretKey(new Uint8Array(32).fill(9));
+const HUMAN = MLDSA65Keypair.fromSecretKey(new Uint8Array(32).fill(7));
+const OTHER_HUMAN = MLDSA65Keypair.fromSecretKey(new Uint8Array(32).fill(9));
 const ORG_A = `0x${'a1'.repeat(32)}`;
 const ORG_B = `0x${'b2'.repeat(32)}`;
 

@@ -413,7 +413,8 @@ export interface PostGroupReceiptsParams {
 }
 
 /** Push mute for a conversation (`all` = notify, `none` = muted). */
-export type NotificationMode = 'all' | 'none';
+/** `mentions` (mentions and replies only) exists for public groups, where it's the default. */
+export type NotificationMode = 'all' | 'mentions' | 'none';
 
 /** Peer receipt privacy: `full` = delivered+read; `delivered_only` = ✓ only. */
 export type ReceiptMode = 'full' | 'delivered_only' | 'none';

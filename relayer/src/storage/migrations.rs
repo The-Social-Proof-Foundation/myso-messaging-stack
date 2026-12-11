@@ -92,6 +92,16 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (33, include_str!("../../migrations/033_presence_last_active.sql")),
     (34, include_str!("../../migrations/034_push_token_app_bundle.sql")),
     (35, include_str!("../../migrations/035_mls_epoch_keys.sql")),
+    (36, include_str!("../../migrations/036_public_groups.sql")),
+    (
+        37,
+        include_str!("../../migrations/037_notification_mode_mentions.sql"),
+    ),
+    (38, include_str!("../../migrations/038_public_reports.sql")),
+    (
+        39,
+        include_str!("../../migrations/039_public_group_moderators.sql"),
+    ),
 ];
 
 /// Strip line comments, then split into individual SQL statements.
@@ -99,6 +109,11 @@ const MIGRATIONS: &[(i32, &str)] = &[
 /// Prepared statements only accept one command per execute. Comment lines must
 /// be removed before splitting on `;` so semicolons inside comments do not
 /// fragment statements (e.g. migration v3 header comment).
+/// Highest migration version this build applies.
+pub fn latest_version() -> i32 {
+    MIGRATIONS.iter().map(|(v, _)| *v).max().unwrap_or(0)
+}
+
 fn split_sql_statements(sql: &str) -> Vec<String> {
     let without_comments = sql
         .lines()

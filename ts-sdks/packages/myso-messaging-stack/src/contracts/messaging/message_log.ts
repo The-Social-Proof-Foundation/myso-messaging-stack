@@ -68,6 +68,18 @@ export const PaidMessageSent = new MoveStruct({
 		created_at_ms: bcs.u64(),
 	},
 });
+export const MessageDigestSent = new MoveStruct({
+	name: `${$moduleName}::MessageDigestSent`,
+	fields: {
+		group_id: bcs.Address,
+		seq: bcs.u64(),
+		sender: bcs.Address,
+		recipient: bcs.Address,
+		content_digest: bcs.vector(bcs.u8()),
+		content_uri: bcs.string(),
+		created_at_ms: bcs.u64(),
+	},
+});
 export const PaidMessageReplied = new MoveStruct({
 	name: `${$moduleName}::PaidMessageReplied`,
 	fields: {
@@ -98,6 +110,21 @@ export const PaymentClaimedSettled = new MoveStruct({
 		treasury_fee: bcs.u64(),
 		net_amount: bcs.u64(),
 		platform_fee_recipient: bcs.Address,
+		ecosystem_fee_recipient: bcs.Address,
+		claimed_at_ms: bcs.u64(),
+	},
+});
+export const PaymentClaimedSettledWithPlatformTreasury = new MoveStruct({
+	name: `${$moduleName}::PaymentClaimedSettledWithPlatformTreasury`,
+	fields: {
+		group_id: bcs.Address,
+		seq: bcs.u64(),
+		recipient: bcs.Address,
+		total_amount: bcs.u64(),
+		platform_fee: bcs.u64(),
+		treasury_fee: bcs.u64(),
+		net_amount: bcs.u64(),
+		platform_id: bcs.Address,
 		ecosystem_fee_recipient: bcs.Address,
 		claimed_at_ms: bcs.u64(),
 	},

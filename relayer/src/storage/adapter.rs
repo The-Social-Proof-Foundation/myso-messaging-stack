@@ -349,6 +349,14 @@ pub trait StorageAdapter: Send + Sync {
         patch: crate::models::ConversationPreferencesPatch,
     ) -> StorageResult<crate::models::ConversationPreferences>;
 
+    /// Wallets that set `notification_mode = mode` for a group (public groups use it to find
+    /// members who asked for every message).
+    async fn list_wallets_with_notification_mode(
+        &self,
+        group_id: &str,
+        mode: &str,
+    ) -> StorageResult<Vec<String>>;
+
     /// Batched `notification_mode` for wallets in a group (missing keys → treat as `all`).
     async fn list_notification_modes(
         &self,

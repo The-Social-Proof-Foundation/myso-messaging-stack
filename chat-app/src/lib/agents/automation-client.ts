@@ -12,17 +12,18 @@
  * ALLOWED_ORIGINS must include this app.
  */
 
+import { MLDSA65Keypair } from '@socialproof/myso/keypairs/mldsa65';
 import { MEMORY_TYPESCRIPT_COMPATIBILITY_VERSION } from '@socialproof/memory';
 
 /**
  * A relayer-signed request identity.
  *
- * The relayer's middleware verifies a raw Ed25519 signature over
+ * The relayer's middleware verifies a raw ML-DSA-65 signature over
  * `timestamp.method.path.bodyHash.nonce.accountId`, where `path` is the
  * path *with* query string.
  */
 export interface AutomationSigner {
-    /** 32-byte Ed25519 seed the agent signs with. */
+    /** 32-byte ML-DSA-65 seed the agent signs with. */
     key: Uint8Array;
     /** `MemoryAccount` object id the agent is registered under. */
     accountId: string;
@@ -212,27 +213,6 @@ function classify(status: number, message: string): AutomationClientError {
     return new AutomationClientError(message, 'engine_unavailable', status);
 }
 
-/**
- * PKCS#8 DER prefix for an Ed25519 private key, followed by the 32-byte seed.
- *
- * Lets WebCrypto import a raw seed without a third-party Ed25519 dependency.
- * Verified to produce byte-identical signatures to the `@noble/ed25519` the
- * Memory SDK signs with, which is what makes the relayer accept them.
- */
-const PKCS8_ED25519_PREFIX = Uint8Array.from([
-    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
-    0x20,
-]);
-
-function base64UrlToBytes(value: string): Uint8Array {
-    const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
-    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
-    const binary = atob(padded);
-    const out = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
-    return out;
-}
-
 function toHex(bytes: Uint8Array): string {
     return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
@@ -242,45 +222,15 @@ async function sha256Hex(input: string): Promise<string> {
     return toHex(new Uint8Array(digest));
 }
 
-/** An imported Ed25519 signing key plus its raw 32-byte public key. */
+/** The agent's ML-DSA-65 keypair plus its raw 1952-byte public key. */
 interface ImportedKey {
-    cryptoKey: CryptoKey;
+    keypair: MLDSA65Keypair;
     publicKeyHex: string;
 }
 
 async function importSigningKey(seed: Uint8Array): Promise<ImportedKey> {
-    const pkcs8 = new Uint8Array(PKCS8_ED25519_PREFIX.length + seed.length);
-    pkcs8.set(PKCS8_ED25519_PREFIX, 0);
-    pkcs8.set(seed, PKCS8_ED25519_PREFIX.length);
-
-    let cryptoKey: CryptoKey;
-    try {
-        cryptoKey = await crypto.subtle.importKey(
-            'pkcs8',
-            pkcs8,
-            { name: 'Ed25519' },
-            true,
-            ['sign'],
-        );
-    } catch {
-        throw new AutomationClientError(
-            'This browser cannot import an Ed25519 key for request signing. ' +
-                'Automation needs WebCrypto Ed25519 (Chrome 113+, Safari 17+, Firefox 130+).',
-            'unknown',
-        );
-    }
-
-    // The relayer expects exactly 32 raw bytes; the JWK `x` field is
-    // base64url of those bytes, whereas the MySo `toMySoBytes()` form is
-    // 33 bytes with a scheme flag byte and would be rejected.
-    const jwk = (await crypto.subtle.exportKey('jwk', cryptoKey)) as JsonWebKey;
-    if (!jwk.x) {
-        throw new AutomationClientError(
-            'Could not derive the agent public key for request signing.',
-            'unknown',
-        );
-    }
-    return { cryptoKey, publicKeyHex: toHex(base64UrlToBytes(jwk.x)) };
+    const keypair = MLDSA65Keypair.fromSecretKey(seed);
+    return { keypair, publicKeyHex: toHex(keypair.getPublicKey().toRawBytes()) };
 }
 
 export class AutomationClient {
@@ -294,7 +244,7 @@ export class AutomationClient {
     static create(signer: AutomationSigner): AutomationClient {
         if (signer.key.length !== 32) {
             throw new AutomationClientError(
-                `Agent signing key must be a 32-byte Ed25519 seed, got ${signer.key.length} bytes.`,
+                `Agent signing key must be a 32-byte ML-DSA-65 seed, got ${signer.key.length} bytes.`,
                 'unknown',
             );
         }
@@ -318,7 +268,7 @@ export class AutomationClient {
         path: string,
         body?: unknown,
     ): Promise<T> {
-        const { cryptoKey, publicKeyHex } = await this.importedKey();
+        const { keypair, publicKeyHex } = await this.importedKey();
 
         const timestamp = Math.floor(Date.now() / 1000).toString();
         const hasBody = method === 'POST' || method === 'PUT';
@@ -329,13 +279,7 @@ export class AutomationClient {
         // Must match the relayer's preimage exactly, including the query string
         // in `path` — it signs `request.uri().path_and_query()`.
         const message = `${timestamp}.${method}.${path}.${bodyHash}.${nonce}.${this.signer.accountId}`;
-        const signature = new Uint8Array(
-            await crypto.subtle.sign(
-                { name: 'Ed25519' },
-                cryptoKey,
-                new TextEncoder().encode(message),
-            ),
-        );
+        const signature = await keypair.sign(new TextEncoder().encode(message));
 
         const res = await fetch(`${this.baseUrl}${path}`, {
             method,

@@ -25,7 +25,19 @@ async fn postgres_migrations_apply_all_versions() {
             .await
             .unwrap();
 
-    assert_eq!(versions, vec![1, 2, 3, 4]);
+    assert_eq!(versions, (1..=migrations::latest_version()).collect::<Vec<_>>());
+
+    for table in ["public_groups", "public_messages", "public_message_signatures", "public_reports"] {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM information_schema.tables \
+             WHERE table_schema = 'public' AND table_name = $1)",
+        )
+        .bind(table)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(exists, "{table} missing");
+    }
 
     let messages_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS (

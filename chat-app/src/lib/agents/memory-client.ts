@@ -127,7 +127,7 @@ export function memoryServerUrl(): string {
  * mismatch is the most common cause of an otherwise opaque auth failure.
  */
 export interface HeadlessAgentMemoryConfig {
-  /** Ed25519 seed the agent signs with. Never the human login key. */
+  /** ML-DSA-65 seed the agent signs with. Never the human login key. */
   key: Uint8Array | number[];
   /** `MemoryAccount` object id the agent is registered under. */
   accountId: string;
@@ -149,7 +149,7 @@ export function createHeadlessAgentMemoryClient(
   const key = config.key instanceof Uint8Array ? config.key : Uint8Array.from(config.key);
   if (key.length !== 32) {
     throw new MemoryClientError(
-      `Agent memory key must be a 32-byte Ed25519 seed, got ${key.length} bytes.`,
+      `Agent memory key must be a 32-byte ML-DSA-65 seed, got ${key.length} bytes.`,
       'unknown',
     );
   }
@@ -377,7 +377,7 @@ export async function recallAgentMemories(
 
 /**
  * `POST /api/ask` is not wrapped by `@socialproof/memory` yet. Reuses the
- * client's private `signedRequest` so the MyData session + Ed25519 envelope
+ * client's private `signedRequest` so the MyData session + ML-DSA-65 envelope
  * (`{ts}.{method}.{path}.{body_sha256}.{nonce}.{account_id}`) stay in lockstep.
  *
  * Generation is served by the AI-credit gateway (`chat → gateway → OpenRouter`),

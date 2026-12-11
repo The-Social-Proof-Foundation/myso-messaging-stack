@@ -8,6 +8,7 @@ pub mod messages;
 pub mod mls;
 pub mod notification_push;
 pub mod presence;
+pub mod public_groups;
 pub mod push_devices;
 pub mod reports;
 pub mod unread_counts;

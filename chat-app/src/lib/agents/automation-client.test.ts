@@ -8,6 +8,7 @@
  * keeps ownership server-stamped.
  */
 
+import { MLDSA65PublicKey } from '@socialproof/myso/keypairs/mldsa65';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -64,14 +65,9 @@ function hexToBytes(hex: string): Uint8Array {
   return out;
 }
 
-/** Import the raw 32-byte public key as a verifier, mirroring the relayer. */
-async function verifier(publicKeyHex: string): Promise<CryptoKey> {
-  const spkiPrefix = hexToBytes('302a300506032b6570032100');
-  const raw = hexToBytes(publicKeyHex);
-  const spki = new Uint8Array(spkiPrefix.length + raw.length);
-  spki.set(spkiPrefix, 0);
-  spki.set(raw, spkiPrefix.length);
-  return crypto.subtle.importKey('spki', spki, { name: 'Ed25519' }, false, ['verify']);
+/** Verify a raw ML-DSA-65 signature by the raw 1952-byte public key, as the relayer does. */
+async function verifySignature(publicKeyHex: string, signatureHex: string, message: string): Promise<boolean> {
+  return new MLDSA65PublicKey(hexToBytes(publicKeyHex)).verify(new TextEncoder().encode(message), hexToBytes(signatureHex));
 }
 
 describe('create', () => {
@@ -101,11 +97,10 @@ function signedPath(url: string): string {
 }
 
 describe('request signing', () => {
-  it('sends exactly 32 raw public key bytes, not the 33-byte flagged form', async () => {
+  it('sends exactly the 1952 raw public key bytes, not the flagged form', async () => {
     await client().listJobs();
-    // The relayer decodes x-public-key into a [u8; 32] and calls
-    // VerifyingKey::from_bytes, so a 33-byte MySo-form key would be a 401.
-    expect(captured[0]?.headers['x-public-key']).toMatch(/^[0-9a-f]{64}$/);
+    // The relayer requires a raw 1952-byte ML-DSA-65 key; the flagged MySo form would be a 401.
+    expect(captured[0]?.headers['x-public-key']).toMatch(/^[0-9a-f]{3904}$/);
   });
 
   it('produces a signature the relayer can verify against the preimage', async () => {
@@ -116,12 +111,7 @@ describe('request signing', () => {
     const bodyHash = await sha256Hex('');
     const preimage = `${sent.headers['x-timestamp']}.GET.${signedPath(sent.url)}.${bodyHash}.${sent.headers['x-nonce']}.${ACCOUNT_ID}`;
     expect(
-      await crypto.subtle.verify(
-        { name: 'Ed25519' },
-        await verifier(sent.headers['x-public-key']!),
-        hexToBytes(sent.headers['x-signature']!),
-        new TextEncoder().encode(preimage),
-      ),
+      await verifySignature(sent.headers['x-public-key']!, sent.headers['x-signature']!, preimage),
     ).toBe(true);
   });
 
@@ -142,7 +132,7 @@ describe('request signing', () => {
     const postHash = await sha256Hex(postBody);
 
     expect(getHash).not.toEqual(postHash);
-    expect(captured[1]?.headers['x-signature']).toMatch(/^[0-9a-f]{128}$/);
+    expect(captured[1]?.headers['x-signature']).toMatch(/^[0-9a-f]{6618}$/);
   });
 
   it('includes a fresh nonce and non-decreasing timestamp on each request', async () => {
@@ -171,13 +161,10 @@ describe('request signing', () => {
     const withoutQuery = `GET.${path.split('?')[0]}.${bodyHash}`;
 
     const verifyWith = async (partial: string) =>
-      crypto.subtle.verify(
-        { name: 'Ed25519' },
-        await verifier(sent.headers['x-public-key']!),
-        hexToBytes(sent.headers['x-signature']!),
-        new TextEncoder().encode(
-          `${sent.headers['x-timestamp']}.${partial}.${sent.headers['x-nonce']}.${ACCOUNT_ID}`,
-        ),
+      verifySignature(
+        sent.headers['x-public-key']!,
+        sent.headers['x-signature']!,
+        `${sent.headers['x-timestamp']}.${partial}.${sent.headers['x-nonce']}.${ACCOUNT_ID}`,
       );
 
     expect(await verifyWith(withQuery)).toBe(true);
@@ -358,20 +345,7 @@ describe('delegate routes', () => {
       [del, 'DELETE', '/api/automation/delegates/n'],
     ] as const) {
       const message = `${entry.headers['x-timestamp']}.${method}.${path}.${await sha256Hex(entry.body)}.${entry.headers['x-nonce']}.${ACCOUNT_ID}`;
-      const publicKey = await crypto.subtle.importKey(
-        'raw',
-        Uint8Array.from(entry.headers['x-public-key'].match(/../g)!.map((h) => parseInt(h, 16))),
-        { name: 'Ed25519' },
-        false,
-        ['verify'],
-      );
-      const signature = Uint8Array.from(entry.headers['x-signature'].match(/../g)!.map((h) => parseInt(h, 16)));
-      const valid = await crypto.subtle.verify(
-        { name: 'Ed25519' },
-        publicKey,
-        signature,
-        new TextEncoder().encode(message),
-      );
+      const valid = await verifySignature(entry.headers['x-public-key'], entry.headers['x-signature'], message);
       expect(valid, `${method} signature`).toBe(true);
     }
   });

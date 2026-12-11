@@ -121,6 +121,7 @@ import { MySoMessagingStackTransactions } from './transactions.js';
 import { MySoMessagingStackBCS } from './bcs.js';
 import { MySoMessagingStackDerive } from './derive.js';
 import { MySoMessagingStackView } from './view.js';
+import { PublicGroupsCall, PublicGroupsRelayer, PublicGroupsTransactions } from './public-groups.js';
 
 /**
  * Client extension factory for messaging groups.
@@ -257,6 +258,15 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 
 	call: MySoMessagingStackCall;
 	tx: MySoMessagingStackTransactions;
+	/**
+	 * Public groups: transactions, and the relayer's public routes (`relayer` is set when the
+	 * client was given a `relayerUrl`).
+	 */
+	publicGroups: {
+		call: PublicGroupsCall;
+		tx: PublicGroupsTransactions;
+		relayer: PublicGroupsRelayer | undefined;
+	};
 	view: MySoMessagingStackView;
 	bcs: MySoMessagingStackBCS;
 	derive: MySoMessagingStackDerive;
@@ -332,6 +342,18 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 		this.tx = new MySoMessagingStackTransactions({
 			call: this.call,
 		});
+		const publicGroupsCall = new PublicGroupsCall({
+			packageConfig: this.#packageConfig,
+			derive: this.derive,
+			permissionedGroupTypeName: groupsExt.bcs.PermissionedGroup.name,
+			resolveMemoryAccountId: async (owner) => this.view.memoryAccountIdForOwner({ owner }),
+		});
+		const publicRelayerUrl = (options.relayer as { relayerUrl?: string }).relayerUrl;
+		this.publicGroups = {
+			call: publicGroupsCall,
+			tx: new PublicGroupsTransactions(publicGroupsCall),
+			relayer: publicRelayerUrl ? new PublicGroupsRelayer({ relayerUrl: publicRelayerUrl }) : undefined,
+		};
 
 		this.#attachments = options.attachments
 			? new AttachmentsManager(this.encryption, options.attachments)

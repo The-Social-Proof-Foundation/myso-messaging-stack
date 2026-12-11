@@ -3,7 +3,8 @@
 mod pg_listener;
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -13,6 +14,7 @@ use uuid::Uuid;
 use crate::auth::MembershipStore;
 use crate::config::Config;
 use crate::handlers::messages::response::MessageResponse;
+use crate::handlers::public_groups::PublicMessageResponse;
 use crate::models::MemberReceipt;
 use crate::storage::{StorageAdapter, StorageResult};
 
@@ -36,6 +38,59 @@ pub const PRESENCE_UPDATED_EVENT_TYPE: &str = "presence.updated";
 /// group — each instance fans out through its own membership store.
 pub const PRESENCE_CHANGED_SIGNAL_TYPE: &str = "presence.changed";
 pub const RECEIPT_UPDATED_EVENT_TYPE: &str = "receipt.updated";
+pub const PUBLIC_MESSAGE_CREATED_EVENT_TYPE: &str = "public_message.created";
+pub const PUBLIC_MESSAGE_DELETED_EVENT_TYPE: &str = "public_message.deleted";
+/// A message hidden after reports that a review restored.
+pub const PUBLIC_MESSAGE_RESTORED_EVENT_TYPE: &str = "public_message.restored";
+
+/// What happened to a public message, as sent to open threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicFrame {
+    Created,
+    /// Deleted, or hidden pending review: content is withheld.
+    Withheld,
+    Restored,
+}
+
+impl PublicFrame {
+    pub fn event_type(self) -> &'static str {
+        match self {
+            Self::Created => PUBLIC_MESSAGE_CREATED_EVENT_TYPE,
+            Self::Withheld => PUBLIC_MESSAGE_DELETED_EVENT_TYPE,
+            Self::Restored => PUBLIC_MESSAGE_RESTORED_EVENT_TYPE,
+        }
+    }
+
+    pub fn from_event_type(event_type: &str) -> Option<Self> {
+        [Self::Created, Self::Withheld, Self::Restored]
+            .into_iter()
+            .find(|f| f.event_type() == event_type)
+    }
+}
+/// Minimum gap between inbox `group.activity` bumps for one public group.
+pub const PUBLIC_ACTIVITY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Cross-instance NOTIFY payload for public-group messages (ids only; listeners load the row).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublicMessageNotifyEvent {
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub group_id: String,
+    pub message_id: Uuid,
+}
+
+/// Public-group message frame. Carries no signature or public key (fetched on request).
+/// Shared by every subscriber (`Arc`) and serialized once, since a public group can have
+/// thousands of readers per message.
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicMessageWireEvent {
+    #[serde(rename = "type")]
+    pub event_type: &'static str,
+    pub message: PublicMessageResponse,
+    /// This frame as JSON, ready to send.
+    #[serde(skip)]
+    pub json: String,
+}
 
 /// Seconds a `typing.start` stays valid without a refresh. The explicit
 /// `typing.stop` is the primary clear; this TTL is the recovery mechanism
@@ -329,8 +384,7 @@ pub enum DiscoveryReason {
     Created,
     /// The wallet was added by someone else.
     Invited,
-    /// Reserved for future self-join flows.
-    #[allow(dead_code)]
+    /// The wallet joined a public group itself.
     Joined,
 }
 
@@ -554,6 +608,7 @@ pub enum RealtimeEvent {
     Typing(TypingEvent),
     PresenceUpdated(PresenceUpdatedEvent),
     ReceiptUpdated(ReceiptUpdatedEvent),
+    PublicMessage(Arc<PublicMessageWireEvent>),
 }
 
 fn is_member_joined_wire(message: &MessageResponse) -> bool {
@@ -572,6 +627,57 @@ pub struct RealtimeHub {
     channels: Arc<RwLock<HashMap<String, broadcast::Sender<RealtimeEvent>>>>,
     user_feed: broadcast::Sender<UserFeedEvent>,
     group_buffer_size: usize,
+    public_buffer_size: usize,
+    public_activity: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Public groups, created on first subscriber and dropped once a publish finds none left.
+    public_channels: Arc<RwLock<HashMap<String, Arc<PublicChannel>>>>,
+}
+
+/// Readers of one public group are split across [`PUBLIC_SHARDS`] broadcast channels, each fed
+/// by its own task. One broadcast channel wakes every receiver from the sending thread, which
+/// tops out around 5K readers at 50 msg/s; sharding spreads those wakeups across workers.
+pub const PUBLIC_SHARDS: usize = 16;
+
+struct PublicChannel {
+    inputs: Vec<tokio::sync::mpsc::Sender<RealtimeEvent>>,
+    outputs: Vec<broadcast::Sender<RealtimeEvent>>,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl PublicChannel {
+    fn new(capacity: usize) -> Self {
+        let mut inputs = Vec::with_capacity(PUBLIC_SHARDS);
+        let mut outputs = Vec::with_capacity(PUBLIC_SHARDS);
+        for _ in 0..PUBLIC_SHARDS {
+            let (input, mut rx) = tokio::sync::mpsc::channel::<RealtimeEvent>(capacity);
+            let output = broadcast::channel(capacity).0;
+            let forward = output.clone();
+            // Ends when the channel (and so `input`) is dropped.
+            tokio::spawn(async move {
+                while let Some(event) = rx.recv().await {
+                    if forward.receiver_count() > 0 {
+                        let _ = forward.send(event);
+                    }
+                }
+            });
+            inputs.push(input);
+            outputs.push(output);
+        }
+        Self {
+            inputs,
+            outputs,
+            next: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<RealtimeEvent> {
+        let shard = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % PUBLIC_SHARDS;
+        self.outputs[shard].subscribe()
+    }
+
+    fn receiver_count(&self) -> usize {
+        self.outputs.iter().map(broadcast::Sender::receiver_count).sum()
+    }
 }
 
 impl Default for RealtimeHub {
@@ -582,30 +688,56 @@ impl Default for RealtimeHub {
 
 impl RealtimeHub {
     pub fn new() -> Self {
-        Self::with_buffer_sizes(256, 512)
+        Self::with_buffer_sizes(256, 512, 4096)
     }
 
     pub fn from_config(config: &Config) -> Self {
         Self::with_buffer_sizes(
             config.realtime_group_buffer_size,
             config.realtime_user_feed_buffer_size,
+            config.public_group_buffer_size,
         )
     }
 
-    fn with_buffer_sizes(group_buffer_size: usize, user_feed_buffer_size: usize) -> Self {
+    fn with_buffer_sizes(
+        group_buffer_size: usize,
+        user_feed_buffer_size: usize,
+        public_buffer_size: usize,
+    ) -> Self {
         Self {
             channels: Arc::new(RwLock::new(HashMap::new())),
             user_feed: broadcast::channel(user_feed_buffer_size.max(1)).0,
             group_buffer_size: group_buffer_size.max(1),
+            public_buffer_size: public_buffer_size.max(1),
+            public_activity: Arc::new(Mutex::new(HashMap::new())),
+            public_channels: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
     fn sender_for_group(&self, group_id: &str) -> broadcast::Sender<RealtimeEvent> {
+        self.sender_with_capacity(group_id, self.group_buffer_size)
+    }
+
+    fn sender_with_capacity(&self, group_id: &str, capacity: usize) -> broadcast::Sender<RealtimeEvent> {
         let mut channels = self.channels.write().expect("realtime hub lock poisoned");
         channels
             .entry(group_id.to_string())
-            .or_insert_with(|| broadcast::channel(self.group_buffer_size).0)
+            .or_insert_with(|| broadcast::channel(capacity).0)
             .clone()
+    }
+
+    /// Subscribes to one shard of a public group's channel (larger public buffer).
+    pub fn subscribe_public(&self, group_id: &str) -> broadcast::Receiver<RealtimeEvent> {
+        // Create and subscribe under the write lock, so a concurrent publish that finds no
+        // readers can't drop the channel in between.
+        let mut channels = self
+            .public_channels
+            .write()
+            .expect("realtime hub lock poisoned");
+        channels
+            .entry(group_id.to_string())
+            .or_insert_with(|| Arc::new(PublicChannel::new(self.public_buffer_size)))
+            .subscribe()
     }
 
     pub fn subscribe(&self, group_id: &str) -> broadcast::Receiver<RealtimeEvent> {
@@ -688,6 +820,77 @@ impl RealtimeHub {
             read_upto: event.read_upto,
         });
         self.publish_event(group_id, RealtimeEvent::ReceiptUpdated(event));
+    }
+
+    /// Public-group message frame to open threads. New messages also bump `group.activity` for
+    /// members' inboxes, at most once per [`PUBLIC_ACTIVITY_INTERVAL`] per group: a busy public
+    /// group would otherwise bump every member's inbox on every message.
+    pub fn publish_public_message(&self, group_id: &str, frame: PublicFrame, message: PublicMessageResponse) {
+        if frame == PublicFrame::Created && self.take_public_activity_slot(group_id) {
+            self.publish_group_activity(group_id, message.order);
+        }
+        let event_type = frame.event_type();
+        let channel = self
+            .public_channels
+            .read()
+            .expect("realtime hub lock poisoned")
+            .get(group_id)
+            .cloned();
+        let Some(channel) = channel else {
+            return;
+        };
+        if channel.receiver_count() == 0 {
+            let mut channels = self
+                .public_channels
+                .write()
+                .expect("realtime hub lock poisoned");
+            if channels.get(group_id).is_some_and(|c| c.receiver_count() == 0) {
+                channels.remove(group_id);
+            }
+            return;
+        }
+        let mut frame = PublicMessageWireEvent {
+            event_type,
+            message,
+            json: String::new(),
+        };
+        match serde_json::to_string(&frame) {
+            Ok(json) => frame.json = json,
+            Err(e) => {
+                warn!("public frame serialize failed for group {group_id}: {e}");
+                return;
+            }
+        }
+        let event = RealtimeEvent::PublicMessage(Arc::new(frame));
+        for input in &channel.inputs {
+            if input.try_send(event.clone()).is_err() {
+                warn!("public group {group_id}: shard queue full, frame dropped for its readers");
+            }
+        }
+    }
+
+    fn take_public_activity_slot(&self, group_id: &str) -> bool {
+        let now = Instant::now();
+        let mut last = self.public_activity.lock().expect("public activity lock poisoned");
+        if last.len() > 16_384 {
+            last.retain(|_, t| now.duration_since(*t) < PUBLIC_ACTIVITY_INTERVAL);
+        }
+        match last.get(group_id) {
+            Some(t) if now.duration_since(*t) < PUBLIC_ACTIVITY_INTERVAL => false,
+            _ => {
+                last.insert(group_id.to_string(), now);
+                true
+            }
+        }
+    }
+
+    /// Live public-group readers on this instance.
+    pub fn subscriber_count(&self, group_id: &str) -> usize {
+        self.public_channels
+            .read()
+            .expect("realtime hub lock poisoned")
+            .get(group_id)
+            .map_or(0, |c| c.receiver_count())
     }
 
     pub fn publish_user_event(&self, event: UserFeedEvent) {

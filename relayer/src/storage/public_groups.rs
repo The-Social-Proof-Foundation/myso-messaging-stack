@@ -1,0 +1,1126 @@
+//! Storage for public groups and their plain-text messages.
+//!
+//! Group rows mirror chain events; messages get a per-group `seq` assigned at insert. Signatures
+//! live in their own table and are only read by the signature endpoint.
+
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::types::Json;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::auth::MembershipStoreType;
+use crate::models::public_group::REPORT_OPEN;
+use crate::models::{
+    PublicAttachment, PublicGroup, PublicMessage, PublicMessageSignature, PublicReport,
+};
+use crate::services::realtime::{
+    PublicMessageNotifyEvent, MESSAGE_EVENTS_CHANNEL, PUBLIC_MESSAGE_CREATED_EVENT_TYPE,
+    PUBLIC_MESSAGE_DELETED_EVENT_TYPE, PUBLIC_MESSAGE_RESTORED_EVENT_TYPE,
+};
+
+use super::adapter::{StorageError, StorageResult};
+
+/// Result of an insert: an existing row is returned when `(group, sender, nonce)` repeats.
+#[derive(Debug, Clone)]
+pub struct PublicInsert {
+    pub message: PublicMessage,
+    pub created: bool,
+}
+
+#[async_trait]
+pub trait PublicGroupStore: Send + Sync {
+    async fn load_groups(&self) -> StorageResult<Vec<PublicGroup>>;
+
+    /// Inserts or replaces a group's chain-mirrored fields. `last_order`, `last_message_at` and
+    /// `created_at` of an existing row are kept.
+    async fn upsert_group(&self, group: &PublicGroup) -> StorageResult<()>;
+
+    async fn insert_attachment(&self, attachment: PublicAttachment) -> StorageResult<()>;
+
+    async fn get_attachment(&self, id: Uuid) -> StorageResult<Option<PublicAttachment>>;
+
+    /// Assigns the next `seq` in the group and stores the message, its signer key and signature,
+    /// and links the message's attachments to it.
+    async fn insert_message(
+        &self,
+        message: PublicMessage,
+        signature: PublicMessageSignature,
+    ) -> StorageResult<PublicInsert>;
+
+    async fn get_message(&self, id: Uuid) -> StorageResult<Option<PublicMessage>>;
+
+    /// Messages in ascending `seq`: the newest page by default, older with `before_seq`,
+    /// newer with `after_seq`.
+    async fn list_messages(
+        &self,
+        group_id: &str,
+        before_seq: Option<i64>,
+        after_seq: Option<i64>,
+        limit: i64,
+    ) -> StorageResult<Vec<PublicMessage>>;
+
+    async fn get_signature(&self, message_id: Uuid) -> StorageResult<Option<PublicMessageSignature>>;
+
+    /// Visible messages after `after_seq`, from someone else, that mention `wallet` or reply to
+    /// one of its messages; counts up to `cap`.
+    async fn count_addressed_after(
+        &self,
+        group_id: &str,
+        wallet: &str,
+        after_seq: i64,
+        cap: i64,
+    ) -> StorageResult<i64>;
+
+    /// Soft-deletes a message. Returns the updated row, or `None` if it doesn't exist.
+    async fn delete_message(&self, message_id: Uuid, by: &str) -> StorageResult<Option<PublicMessage>>;
+
+    async fn set_message_hidden(
+        &self,
+        message_id: Uuid,
+        hidden: bool,
+    ) -> StorageResult<Option<PublicMessage>>;
+
+    /// Stores a report. Returns false when this reporter already has a report on the target.
+    async fn insert_report(&self, report: PublicReport) -> StorageResult<bool>;
+
+    /// Distinct reporters with an open report on the message.
+    async fn count_open_message_reporters(&self, message_id: Uuid) -> StorageResult<i64>;
+
+    /// Open reports on the group or any of its messages, and their distinct reporters.
+    async fn count_open_group_reports(&self, group_id: &str) -> StorageResult<(i64, i64)>;
+
+    /// Oldest first.
+    async fn list_reports(&self, status: &str, limit: i64) -> StorageResult<Vec<PublicReport>>;
+
+    /// Closes every open report on a target (`message_id` none = the group itself) with
+    /// `status`. Returns how many were closed.
+    async fn resolve_reports(
+        &self,
+        group_id: &str,
+        message_id: Option<Uuid>,
+        status: &str,
+    ) -> StorageResult<u64>;
+}
+
+// === In-memory ===
+
+#[derive(Default)]
+struct MemoryState {
+    groups: HashMap<String, PublicGroup>,
+    messages: HashMap<Uuid, PublicMessage>,
+    by_group: HashMap<String, Vec<Uuid>>,
+    by_nonce: HashMap<(String, String, String), Uuid>,
+    signatures: HashMap<Uuid, PublicMessageSignature>,
+    reports: Vec<PublicReport>,
+    attachments: HashMap<Uuid, PublicAttachment>,
+}
+
+/// In-memory store for local dev and tests (paired with `MEMBERSHIP_STORE_TYPE=memory`).
+#[derive(Default)]
+pub struct InMemoryPublicGroupStore {
+    state: RwLock<MemoryState>,
+}
+
+impl InMemoryPublicGroupStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+fn poisoned<E: std::fmt::Display>(e: E) -> StorageError {
+    StorageError::OperationFailed(format!("InMemoryPublicGroupStore lock poisoned: {e}"))
+}
+
+#[async_trait]
+impl PublicGroupStore for InMemoryPublicGroupStore {
+    async fn load_groups(&self) -> StorageResult<Vec<PublicGroup>> {
+        let state = self.state.read().map_err(poisoned)?;
+        Ok(state.groups.values().cloned().collect())
+    }
+
+    async fn upsert_group(&self, group: &PublicGroup) -> StorageResult<()> {
+        let mut state = self.state.write().map_err(poisoned)?;
+        let mut row = group.clone();
+        if let Some(existing) = state.groups.get(&group.group_id) {
+            row.last_order = existing.last_order;
+            row.last_message_at = existing.last_message_at;
+            row.created_at = existing.created_at;
+        }
+        state.groups.insert(group.group_id.clone(), row);
+        Ok(())
+    }
+
+    async fn insert_attachment(&self, attachment: PublicAttachment) -> StorageResult<()> {
+        let mut state = self.state.write().map_err(poisoned)?;
+        state.attachments.insert(attachment.id, attachment);
+        Ok(())
+    }
+
+    async fn get_attachment(&self, id: Uuid) -> StorageResult<Option<PublicAttachment>> {
+        let state = self.state.read().map_err(poisoned)?;
+        Ok(state.attachments.get(&id).cloned())
+    }
+
+    async fn insert_message(
+        &self,
+        mut message: PublicMessage,
+        signature: PublicMessageSignature,
+    ) -> StorageResult<PublicInsert> {
+        let mut state = self.state.write().map_err(poisoned)?;
+        let nonce_key = (
+            message.group_id.clone(),
+            message.sender.clone(),
+            message.nonce.clone(),
+        );
+        if let Some(existing) = state.by_nonce.get(&nonce_key) {
+            let existing = state.messages[existing].clone();
+            return Ok(PublicInsert {
+                message: existing,
+                created: false,
+            });
+        }
+        let group = state
+            .groups
+            .get_mut(&message.group_id)
+            .ok_or_else(|| StorageError::GroupNotFound(message.group_id.clone()))?;
+        group.last_order += 1;
+        group.last_message_at = Some(message.created_at);
+        message.seq = group.last_order;
+
+        state.by_nonce.insert(nonce_key, message.id);
+        state
+            .by_group
+            .entry(message.group_id.clone())
+            .or_default()
+            .push(message.id);
+        state.signatures.insert(message.id, signature);
+        for attachment in &message.attachments {
+            if let Some(stored) = state.attachments.get_mut(&attachment.id) {
+                stored.message_id = Some(message.id);
+            }
+        }
+        state.messages.insert(message.id, message.clone());
+        Ok(PublicInsert {
+            message,
+            created: true,
+        })
+    }
+
+    async fn get_message(&self, id: Uuid) -> StorageResult<Option<PublicMessage>> {
+        let state = self.state.read().map_err(poisoned)?;
+        Ok(state.messages.get(&id).cloned())
+    }
+
+    async fn list_messages(
+        &self,
+        group_id: &str,
+        before_seq: Option<i64>,
+        after_seq: Option<i64>,
+        limit: i64,
+    ) -> StorageResult<Vec<PublicMessage>> {
+        let state = self.state.read().map_err(poisoned)?;
+        let Some(ids) = state.by_group.get(group_id) else {
+            return Ok(vec![]);
+        };
+        let rows: Vec<PublicMessage> = ids
+            .iter()
+            .map(|id| state.messages[id].clone())
+            .filter(|m| before_seq.is_none_or(|b| m.seq < b))
+            .filter(|m| after_seq.is_none_or(|a| m.seq > a))
+            .collect();
+        let limit = limit.max(0) as usize;
+        let page = if after_seq.is_some() {
+            rows.into_iter().take(limit).collect()
+        } else {
+            let skip = rows.len().saturating_sub(limit);
+            rows.into_iter().skip(skip).collect()
+        };
+        Ok(page)
+    }
+
+    async fn get_signature(&self, message_id: Uuid) -> StorageResult<Option<PublicMessageSignature>> {
+        let state = self.state.read().map_err(poisoned)?;
+        Ok(state.signatures.get(&message_id).cloned())
+    }
+
+    async fn count_addressed_after(
+        &self,
+        group_id: &str,
+        wallet: &str,
+        after_seq: i64,
+        cap: i64,
+    ) -> StorageResult<i64> {
+        let state = self.state.read().map_err(poisoned)?;
+        let Some(ids) = state.by_group.get(group_id) else {
+            return Ok(0);
+        };
+        let replies_to_wallet = |m: &PublicMessage| {
+            m.reply_to
+                .and_then(|parent| state.messages.get(&parent))
+                .is_some_and(|parent| parent.sender == wallet)
+        };
+        let count = ids
+            .iter()
+            .map(|id| &state.messages[id])
+            .filter(|m| m.seq > after_seq && m.deleted_at.is_none() && m.hidden_at.is_none())
+            .filter(|m| m.sender != wallet)
+            .filter(|m| m.mentions.iter().any(|w| w == wallet) || replies_to_wallet(m))
+            .take(cap.max(0) as usize)
+            .count();
+        Ok(count as i64)
+    }
+
+    async fn delete_message(&self, message_id: Uuid, by: &str) -> StorageResult<Option<PublicMessage>> {
+        let mut state = self.state.write().map_err(poisoned)?;
+        let Some(message) = state.messages.get_mut(&message_id) else {
+            return Ok(None);
+        };
+        if message.deleted_at.is_none() {
+            message.deleted_at = Some(Utc::now());
+            message.deleted_by = Some(by.to_string());
+        }
+        Ok(Some(message.clone()))
+    }
+
+    async fn set_message_hidden(
+        &self,
+        message_id: Uuid,
+        hidden: bool,
+    ) -> StorageResult<Option<PublicMessage>> {
+        let mut state = self.state.write().map_err(poisoned)?;
+        let Some(message) = state.messages.get_mut(&message_id) else {
+            return Ok(None);
+        };
+        message.hidden_at = if hidden {
+            message.hidden_at.or(Some(Utc::now()))
+        } else {
+            None
+        };
+        Ok(Some(message.clone()))
+    }
+
+    async fn insert_report(&self, report: PublicReport) -> StorageResult<bool> {
+        let mut state = self.state.write().map_err(poisoned)?;
+        let duplicate = state.reports.iter().any(|r| {
+            r.reporter == report.reporter
+                && r.group_id == report.group_id
+                && r.message_id == report.message_id
+        });
+        if duplicate {
+            return Ok(false);
+        }
+        state.reports.push(report);
+        Ok(true)
+    }
+
+    async fn count_open_message_reporters(&self, message_id: Uuid) -> StorageResult<i64> {
+        let state = self.state.read().map_err(poisoned)?;
+        let reporters: std::collections::HashSet<&str> = state
+            .reports
+            .iter()
+            .filter(|r| r.status == REPORT_OPEN && r.message_id == Some(message_id))
+            .map(|r| r.reporter.as_str())
+            .collect();
+        Ok(reporters.len() as i64)
+    }
+
+    async fn count_open_group_reports(&self, group_id: &str) -> StorageResult<(i64, i64)> {
+        let state = self.state.read().map_err(poisoned)?;
+        let open: Vec<&PublicReport> = state
+            .reports
+            .iter()
+            .filter(|r| r.status == REPORT_OPEN && r.group_id == group_id)
+            .collect();
+        let reporters: std::collections::HashSet<&str> =
+            open.iter().map(|r| r.reporter.as_str()).collect();
+        Ok((open.len() as i64, reporters.len() as i64))
+    }
+
+    async fn list_reports(&self, status: &str, limit: i64) -> StorageResult<Vec<PublicReport>> {
+        let state = self.state.read().map_err(poisoned)?;
+        let mut rows: Vec<PublicReport> = state
+            .reports
+            .iter()
+            .filter(|r| r.status == status)
+            .cloned()
+            .collect();
+        rows.sort_by_key(|r| r.created_at);
+        rows.truncate(limit.max(0) as usize);
+        Ok(rows)
+    }
+
+    async fn resolve_reports(
+        &self,
+        group_id: &str,
+        message_id: Option<Uuid>,
+        status: &str,
+    ) -> StorageResult<u64> {
+        let mut state = self.state.write().map_err(poisoned)?;
+        let now = Utc::now();
+        let mut closed = 0;
+        for report in state.reports.iter_mut().filter(|r| {
+            r.status == REPORT_OPEN && r.group_id == group_id && r.message_id == message_id
+        }) {
+            report.status = status.to_string();
+            report.resolved_at = Some(now);
+            closed += 1;
+        }
+        Ok(closed)
+    }
+}
+
+// === Postgres ===
+
+pub struct PostgresPublicGroupStore {
+    pool: PgPool,
+}
+
+impl PostgresPublicGroupStore {
+    pub async fn connect(database_url: &str) -> Result<Arc<Self>, String> {
+        let pool = PgPoolOptions::new()
+            .max_connections(5)
+            .connect(database_url)
+            .await
+            .map_err(|e| e.to_string())?;
+        crate::storage::migrations::run_migrations(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Arc::new(Self { pool }))
+    }
+
+    async fn notify(&self, event_type: &'static str, message: &PublicMessage) {
+        let payload = PublicMessageNotifyEvent {
+            event_type: event_type.to_string(),
+            group_id: message.group_id.clone(),
+            message_id: message.id,
+        };
+        let Ok(payload) = serde_json::to_string(&payload) else {
+            return;
+        };
+        if let Err(e) = sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(MESSAGE_EVENTS_CHANNEL)
+            .bind(payload)
+            .execute(&self.pool)
+            .await
+        {
+            tracing::warn!("public message notify failed: {e}");
+        }
+    }
+
+    async fn find_by_nonce(
+        &self,
+        group_id: &str,
+        sender: &str,
+        nonce: &str,
+    ) -> StorageResult<Option<PublicMessage>> {
+        let row = sqlx::query_as::<_, PublicMessageRow>(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM public_messages \
+             WHERE group_id = $1 AND sender = $2 AND nonce = $3"
+        ))
+        .bind(group_id)
+        .bind(sender)
+        .bind(nonce)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(op_failed)?;
+        Ok(row.map(Into::into))
+    }
+}
+
+const MESSAGE_COLUMNS: &str = "id, group_id, seq, sender, kind, text, shared_post_address, \
+    reply_to, mentions, nonce, client_created_at_ms, key_id, created_at, deleted_at, deleted_by, \
+    hidden_at, attachments";
+
+const ATTACHMENT_COLUMNS: &str =
+    "id, group_id, uploader, mime_type, size, hash, message_id, created_at";
+
+const REPORT_COLUMNS: &str =
+    "id, group_id, message_id, reporter, reason, note, status, created_at, resolved_at";
+
+const GROUP_COLUMNS: &str = "group_id, uuid, creator, name, handle, avatar_url, rules, join_mode, \
+    slow_mode_secs, posting_mode, member_cap, member_count, staff, moderators, link_allowlist, \
+    hidden, last_order, last_message_at, created_at";
+
+fn op_failed(e: sqlx::Error) -> StorageError {
+    StorageError::OperationFailed(e.to_string())
+}
+
+fn is_unique_violation(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|db| db.code())
+        .is_some_and(|code| code == "23505")
+}
+
+#[async_trait]
+impl PublicGroupStore for PostgresPublicGroupStore {
+    async fn load_groups(&self) -> StorageResult<Vec<PublicGroup>> {
+        let rows = sqlx::query_as::<_, PublicGroupRow>(&format!(
+            "SELECT {GROUP_COLUMNS} FROM public_groups"
+        ))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(op_failed)?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    async fn upsert_group(&self, group: &PublicGroup) -> StorageResult<()> {
+        sqlx::query(
+            r#"INSERT INTO public_groups (
+                group_id, uuid, creator, name, handle, avatar_url, rules, join_mode,
+                slow_mode_secs, posting_mode, member_cap, member_count, staff, hidden,
+                link_allowlist, moderators, last_order, last_message_at, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $16, $17, 0, NULL, $15)
+            ON CONFLICT (group_id) DO UPDATE SET
+                uuid = EXCLUDED.uuid,
+                creator = EXCLUDED.creator,
+                name = EXCLUDED.name,
+                handle = EXCLUDED.handle,
+                avatar_url = EXCLUDED.avatar_url,
+                rules = EXCLUDED.rules,
+                join_mode = EXCLUDED.join_mode,
+                slow_mode_secs = EXCLUDED.slow_mode_secs,
+                posting_mode = EXCLUDED.posting_mode,
+                member_cap = EXCLUDED.member_cap,
+                member_count = EXCLUDED.member_count,
+                staff = EXCLUDED.staff,
+                hidden = EXCLUDED.hidden,
+                link_allowlist = EXCLUDED.link_allowlist,
+                moderators = EXCLUDED.moderators"#,
+        )
+        .bind(&group.group_id)
+        .bind(&group.uuid)
+        .bind(&group.creator)
+        .bind(&group.name)
+        .bind(&group.handle)
+        .bind(&group.avatar_url)
+        .bind(&group.rules)
+        .bind(group.join_mode)
+        .bind(group.slow_mode_secs)
+        .bind(group.posting_mode)
+        .bind(group.member_cap)
+        .bind(group.member_count)
+        .bind(Json(&group.staff))
+        .bind(group.hidden)
+        .bind(group.created_at)
+        .bind(Json(&group.link_allowlist))
+        .bind(Json(&group.moderators))
+        .execute(&self.pool)
+        .await
+        .map_err(op_failed)?;
+        Ok(())
+    }
+
+    async fn insert_attachment(&self, a: PublicAttachment) -> StorageResult<()> {
+        sqlx::query(&format!(
+            "INSERT INTO public_attachments ({ATTACHMENT_COLUMNS}) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
+        ))
+        .bind(a.id)
+        .bind(&a.group_id)
+        .bind(&a.uploader)
+        .bind(&a.mime_type)
+        .bind(a.size)
+        .bind(&a.hash)
+        .bind(a.message_id)
+        .bind(a.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(op_failed)?;
+        Ok(())
+    }
+
+    async fn get_attachment(&self, id: Uuid) -> StorageResult<Option<PublicAttachment>> {
+        let row = sqlx::query_as::<_, PublicAttachmentRow>(&format!(
+            "SELECT {ATTACHMENT_COLUMNS} FROM public_attachments WHERE id = $1"
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(op_failed)?;
+        Ok(row.map(|r| PublicAttachment {
+            id: r.id,
+            group_id: r.group_id,
+            uploader: r.uploader,
+            mime_type: r.mime_type,
+            size: r.size,
+            hash: r.hash,
+            message_id: r.message_id,
+            created_at: r.created_at,
+        }))
+    }
+
+    async fn insert_message(
+        &self,
+        mut message: PublicMessage,
+        signature: PublicMessageSignature,
+    ) -> StorageResult<PublicInsert> {
+        if let Some(existing) = self
+            .find_by_nonce(&message.group_id, &message.sender, &message.nonce)
+            .await?
+        {
+            return Ok(PublicInsert {
+                message: existing,
+                created: false,
+            });
+        }
+
+        let mut tx = self.pool.begin().await.map_err(op_failed)?;
+        // The row lock on the group serializes seq assignment per group.
+        let seq: Option<i64> = sqlx::query_scalar(
+            "UPDATE public_groups SET last_order = last_order + 1, last_message_at = $2 \
+             WHERE group_id = $1 RETURNING last_order",
+        )
+        .bind(&message.group_id)
+        .bind(message.created_at)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(op_failed)?;
+        let Some(seq) = seq else {
+            return Err(StorageError::GroupNotFound(message.group_id));
+        };
+        message.seq = seq;
+
+        sqlx::query(
+            "INSERT INTO signer_keys (key_id, public_key) VALUES ($1, $2) \
+             ON CONFLICT (key_id) DO NOTHING",
+        )
+        .bind(&message.key_id)
+        .bind(&signature.public_key)
+        .execute(&mut *tx)
+        .await
+        .map_err(op_failed)?;
+
+        let inserted = sqlx::query(
+            r#"INSERT INTO public_messages (
+                id, group_id, seq, sender, kind, text, shared_post_address, reply_to, mentions,
+                nonce, client_created_at_ms, key_id, created_at, attachments
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)"#,
+        )
+        .bind(message.id)
+        .bind(&message.group_id)
+        .bind(message.seq)
+        .bind(&message.sender)
+        .bind(&message.kind)
+        .bind(&message.text)
+        .bind(&message.shared_post_address)
+        .bind(message.reply_to)
+        .bind(Json(&message.mentions))
+        .bind(&message.nonce)
+        .bind(message.client_created_at_ms)
+        .bind(&message.key_id)
+        .bind(message.created_at)
+        .bind(Json(&message.attachments))
+        .execute(&mut *tx)
+        .await;
+        if let Err(e) = inserted {
+            if is_unique_violation(&e) {
+                drop(tx);
+                // A concurrent retry with the same nonce won the race.
+                if let Some(existing) = self
+                    .find_by_nonce(&message.group_id, &message.sender, &message.nonce)
+                    .await?
+                {
+                    return Ok(PublicInsert {
+                        message: existing,
+                        created: false,
+                    });
+                }
+            }
+            return Err(op_failed(e));
+        }
+
+        sqlx::query(
+            "INSERT INTO public_message_signatures \
+             (message_id, signature, multisig_public_key, member_index) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(message.id)
+        .bind(&signature.signature)
+        .bind(&signature.multisig_public_key)
+        .bind(signature.member_index)
+        .execute(&mut *tx)
+        .await
+        .map_err(op_failed)?;
+
+        if !message.attachments.is_empty() {
+            let ids: Vec<Uuid> = message.attachments.iter().map(|a| a.id).collect();
+            sqlx::query("UPDATE public_attachments SET message_id = $1 WHERE id = ANY($2)")
+                .bind(message.id)
+                .bind(&ids)
+                .execute(&mut *tx)
+                .await
+                .map_err(op_failed)?;
+        }
+
+        tx.commit().await.map_err(op_failed)?;
+        self.notify(PUBLIC_MESSAGE_CREATED_EVENT_TYPE, &message).await;
+        Ok(PublicInsert {
+            message,
+            created: true,
+        })
+    }
+
+    async fn get_message(&self, id: Uuid) -> StorageResult<Option<PublicMessage>> {
+        let row = sqlx::query_as::<_, PublicMessageRow>(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM public_messages WHERE id = $1"
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(op_failed)?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn list_messages(
+        &self,
+        group_id: &str,
+        before_seq: Option<i64>,
+        after_seq: Option<i64>,
+        limit: i64,
+    ) -> StorageResult<Vec<PublicMessage>> {
+        let rows = if let Some(after) = after_seq {
+            sqlx::query_as::<_, PublicMessageRow>(&format!(
+                "SELECT {MESSAGE_COLUMNS} FROM public_messages \
+                 WHERE group_id = $1 AND seq > $2 ORDER BY seq ASC LIMIT $3"
+            ))
+            .bind(group_id)
+            .bind(after)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+        } else {
+            let mut rows = sqlx::query_as::<_, PublicMessageRow>(&format!(
+                "SELECT {MESSAGE_COLUMNS} FROM public_messages \
+                 WHERE group_id = $1 AND seq < $2 ORDER BY seq DESC LIMIT $3"
+            ))
+            .bind(group_id)
+            .bind(before_seq.unwrap_or(i64::MAX))
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await;
+            if let Ok(rows) = rows.as_mut() {
+                rows.reverse();
+            }
+            rows
+        }
+        .map_err(op_failed)?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    async fn count_addressed_after(
+        &self,
+        group_id: &str,
+        wallet: &str,
+        after_seq: i64,
+        cap: i64,
+    ) -> StorageResult<i64> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM ( \
+               SELECT 1 FROM public_messages m \
+               WHERE m.group_id = $1 AND m.seq > $3 AND m.sender <> $2 \
+                 AND m.deleted_at IS NULL AND m.hidden_at IS NULL \
+                 AND (m.mentions ? $2 OR EXISTS ( \
+                   SELECT 1 FROM public_messages p WHERE p.id = m.reply_to AND p.sender = $2)) \
+               LIMIT $4) addressed",
+        )
+        .bind(group_id)
+        .bind(wallet)
+        .bind(after_seq)
+        .bind(cap)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(op_failed)
+    }
+
+    async fn get_signature(&self, message_id: Uuid) -> StorageResult<Option<PublicMessageSignature>> {
+        let row = sqlx::query_as::<_, SignatureRow>(
+            "SELECT s.signature, k.public_key, s.multisig_public_key, s.member_index \
+             FROM public_message_signatures s \
+             JOIN public_messages m ON m.id = s.message_id \
+             JOIN signer_keys k ON k.key_id = m.key_id \
+             WHERE s.message_id = $1",
+        )
+        .bind(message_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(op_failed)?;
+        Ok(row.map(|r| PublicMessageSignature {
+            signature: r.signature,
+            public_key: r.public_key,
+            multisig_public_key: r.multisig_public_key,
+            member_index: r.member_index,
+        }))
+    }
+
+    async fn delete_message(&self, message_id: Uuid, by: &str) -> StorageResult<Option<PublicMessage>> {
+        let row = sqlx::query_as::<_, PublicMessageRow>(&format!(
+            "UPDATE public_messages \
+             SET deleted_at = COALESCE(deleted_at, NOW()), deleted_by = COALESCE(deleted_by, $2) \
+             WHERE id = $1 RETURNING {MESSAGE_COLUMNS}"
+        ))
+        .bind(message_id)
+        .bind(by)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(op_failed)?;
+        let message: Option<PublicMessage> = row.map(Into::into);
+        if let Some(message) = &message {
+            self.notify(PUBLIC_MESSAGE_DELETED_EVENT_TYPE, message).await;
+        }
+        Ok(message)
+    }
+
+    async fn set_message_hidden(
+        &self,
+        message_id: Uuid,
+        hidden: bool,
+    ) -> StorageResult<Option<PublicMessage>> {
+        let row = sqlx::query_as::<_, PublicMessageRow>(&format!(
+            "UPDATE public_messages \
+             SET hidden_at = CASE WHEN $2 THEN COALESCE(hidden_at, NOW()) ELSE NULL END \
+             WHERE id = $1 RETURNING {MESSAGE_COLUMNS}"
+        ))
+        .bind(message_id)
+        .bind(hidden)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(op_failed)?;
+        let message: Option<PublicMessage> = row.map(Into::into);
+        if let Some(message) = &message {
+            // Hidden goes out like a deletion; un-hiding re-sends the message.
+            let event_type = if hidden {
+                PUBLIC_MESSAGE_DELETED_EVENT_TYPE
+            } else {
+                PUBLIC_MESSAGE_RESTORED_EVENT_TYPE
+            };
+            self.notify(event_type, message).await;
+        }
+        Ok(message)
+    }
+
+    async fn insert_report(&self, report: PublicReport) -> StorageResult<bool> {
+        let result = sqlx::query(
+            "INSERT INTO public_reports \
+             (id, group_id, message_id, reporter, reason, note, status, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
+        )
+        .bind(report.id)
+        .bind(&report.group_id)
+        .bind(report.message_id)
+        .bind(&report.reporter)
+        .bind(&report.reason)
+        .bind(&report.note)
+        .bind(&report.status)
+        .bind(report.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(op_failed)?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn count_open_message_reporters(&self, message_id: Uuid) -> StorageResult<i64> {
+        sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT reporter) FROM public_reports \
+             WHERE message_id = $1 AND status = 'open'",
+        )
+        .bind(message_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(op_failed)
+    }
+
+    async fn count_open_group_reports(&self, group_id: &str) -> StorageResult<(i64, i64)> {
+        sqlx::query_as(
+            "SELECT COUNT(*), COUNT(DISTINCT reporter) FROM public_reports \
+             WHERE group_id = $1 AND status = 'open'",
+        )
+        .bind(group_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(op_failed)
+    }
+
+    async fn list_reports(&self, status: &str, limit: i64) -> StorageResult<Vec<PublicReport>> {
+        let rows = sqlx::query_as::<_, PublicReportRow>(&format!(
+            "SELECT {REPORT_COLUMNS} FROM public_reports WHERE status = $1 \
+             ORDER BY created_at ASC LIMIT $2"
+        ))
+        .bind(status)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(op_failed)?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    async fn resolve_reports(
+        &self,
+        group_id: &str,
+        message_id: Option<Uuid>,
+        status: &str,
+    ) -> StorageResult<u64> {
+        let result = sqlx::query(
+            "UPDATE public_reports SET status = $3, resolved_at = NOW() \
+             WHERE group_id = $1 AND message_id IS NOT DISTINCT FROM $2 AND status = 'open'",
+        )
+        .bind(group_id)
+        .bind(message_id)
+        .bind(status)
+        .execute(&self.pool)
+        .await
+        .map_err(op_failed)?;
+        Ok(result.rows_affected())
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct PublicAttachmentRow {
+    id: Uuid,
+    group_id: String,
+    uploader: String,
+    mime_type: String,
+    size: i64,
+    hash: String,
+    message_id: Option<Uuid>,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(sqlx::FromRow)]
+struct PublicReportRow {
+    id: Uuid,
+    group_id: String,
+    message_id: Option<Uuid>,
+    reporter: String,
+    reason: String,
+    note: Option<String>,
+    status: String,
+    created_at: DateTime<Utc>,
+    resolved_at: Option<DateTime<Utc>>,
+}
+
+impl From<PublicReportRow> for PublicReport {
+    fn from(r: PublicReportRow) -> Self {
+        Self {
+            id: r.id,
+            group_id: r.group_id,
+            message_id: r.message_id,
+            reporter: r.reporter,
+            reason: r.reason,
+            note: r.note,
+            status: r.status,
+            created_at: r.created_at,
+            resolved_at: r.resolved_at,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct PublicGroupRow {
+    group_id: String,
+    uuid: String,
+    creator: String,
+    name: String,
+    handle: Option<String>,
+    avatar_url: Option<String>,
+    rules: Option<String>,
+    join_mode: i16,
+    slow_mode_secs: i32,
+    posting_mode: i16,
+    member_cap: i64,
+    member_count: i64,
+    staff: Json<Vec<String>>,
+    moderators: Json<Vec<String>>,
+    link_allowlist: Json<Vec<String>>,
+    hidden: bool,
+    last_order: i64,
+    last_message_at: Option<DateTime<Utc>>,
+    created_at: DateTime<Utc>,
+}
+
+impl From<PublicGroupRow> for PublicGroup {
+    fn from(r: PublicGroupRow) -> Self {
+        Self {
+            group_id: r.group_id,
+            uuid: r.uuid,
+            creator: r.creator,
+            name: r.name,
+            handle: r.handle,
+            avatar_url: r.avatar_url,
+            rules: r.rules,
+            join_mode: r.join_mode,
+            slow_mode_secs: r.slow_mode_secs,
+            posting_mode: r.posting_mode,
+            member_cap: r.member_cap,
+            member_count: r.member_count,
+            staff: r.staff.0,
+            moderators: r.moderators.0,
+            link_allowlist: r.link_allowlist.0,
+            hidden: r.hidden,
+            last_order: r.last_order,
+            last_message_at: r.last_message_at,
+            created_at: r.created_at,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct PublicMessageRow {
+    id: Uuid,
+    group_id: String,
+    seq: i64,
+    sender: String,
+    kind: String,
+    text: String,
+    shared_post_address: Option<String>,
+    reply_to: Option<Uuid>,
+    mentions: Json<Vec<String>>,
+    nonce: String,
+    client_created_at_ms: i64,
+    key_id: Vec<u8>,
+    created_at: DateTime<Utc>,
+    deleted_at: Option<DateTime<Utc>>,
+    deleted_by: Option<String>,
+    hidden_at: Option<DateTime<Utc>>,
+    attachments: Json<Vec<crate::models::PublicAttachmentRef>>,
+}
+
+impl From<PublicMessageRow> for PublicMessage {
+    fn from(r: PublicMessageRow) -> Self {
+        Self {
+            id: r.id,
+            group_id: r.group_id,
+            seq: r.seq,
+            sender: r.sender,
+            kind: r.kind,
+            text: r.text,
+            shared_post_address: r.shared_post_address,
+            reply_to: r.reply_to,
+            mentions: r.mentions.0,
+            nonce: r.nonce,
+            client_created_at_ms: r.client_created_at_ms,
+            key_id: r.key_id,
+            created_at: r.created_at,
+            deleted_at: r.deleted_at,
+            deleted_by: r.deleted_by,
+            hidden_at: r.hidden_at,
+            attachments: r.attachments.0,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct SignatureRow {
+    signature: Vec<u8>,
+    public_key: Vec<u8>,
+    multisig_public_key: Option<Vec<u8>>,
+    member_index: Option<i16>,
+}
+
+pub async fn create_public_group_store_async(
+    store_type: MembershipStoreType,
+    database_url: Option<&str>,
+) -> Arc<dyn PublicGroupStore> {
+    match store_type {
+        MembershipStoreType::InMemory => Arc::new(InMemoryPublicGroupStore::new()),
+        MembershipStoreType::Postgres => {
+            let url = database_url
+                .expect("DATABASE_URL required when MEMBERSHIP_STORE_TYPE=postgres");
+            PostgresPublicGroupStore::connect(url)
+                .await
+                .expect("Failed to connect Postgres public group store")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(group: &str, nonce: &str) -> PublicMessage {
+        PublicMessage {
+            id: Uuid::new_v4(),
+            group_id: group.to_string(),
+            seq: 0,
+            sender: "0xalice".to_string(),
+            kind: "text".to_string(),
+            text: "hi".to_string(),
+            shared_post_address: None,
+            reply_to: None,
+            mentions: vec![],
+            nonce: nonce.to_string(),
+            client_created_at_ms: 0,
+            key_id: vec![1; 32],
+            created_at: Utc::now(),
+            deleted_at: None,
+            deleted_by: None,
+            hidden_at: None,
+            attachments: vec![],
+        }
+    }
+
+    fn signature() -> PublicMessageSignature {
+        PublicMessageSignature {
+            signature: vec![0; 3309],
+            public_key: vec![0; 1952],
+            multisig_public_key: None,
+            member_index: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn in_memory_assigns_seq_and_dedupes_nonce() {
+        let store = InMemoryPublicGroupStore::new();
+        let group = PublicGroup::new("0xg".into(), "u".into(), "0xalice".into(), "G".into(), Utc::now());
+        store.upsert_group(&group).await.unwrap();
+
+        let first = store.insert_message(message("0xg", "n1"), signature()).await.unwrap();
+        let second = store.insert_message(message("0xg", "n2"), signature()).await.unwrap();
+        let repeat = store.insert_message(message("0xg", "n1"), signature()).await.unwrap();
+        assert_eq!(first.message.seq, 1);
+        assert_eq!(second.message.seq, 2);
+        assert!(!repeat.created);
+        assert_eq!(repeat.message.id, first.message.id);
+
+        let page = store.list_messages("0xg", None, None, 1).await.unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].seq, 2);
+        let older = store.list_messages("0xg", Some(2), None, 10).await.unwrap();
+        assert_eq!(older.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![1]);
+        let newer = store.list_messages("0xg", None, Some(1), 10).await.unwrap();
+        assert_eq!(newer.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![2]);
+    }
+
+    #[tokio::test]
+    async fn in_memory_rejects_unknown_group_and_keeps_order_on_upsert() {
+        let store = InMemoryPublicGroupStore::new();
+        assert!(matches!(
+            store.insert_message(message("0xnone", "n"), signature()).await,
+            Err(StorageError::GroupNotFound(_))
+        ));
+
+        let mut group = PublicGroup::new("0xg".into(), "u".into(), "0xa".into(), "G".into(), Utc::now());
+        store.upsert_group(&group).await.unwrap();
+        store.insert_message(message("0xg", "n"), signature()).await.unwrap();
+        group.name = "Renamed".into();
+        store.upsert_group(&group).await.unwrap();
+        let groups = store.load_groups().await.unwrap();
+        assert_eq!(groups[0].last_order, 1);
+        assert_eq!(groups[0].name, "Renamed");
+    }
+
+    #[tokio::test]
+    async fn in_memory_soft_delete() {
+        let store = InMemoryPublicGroupStore::new();
+        let group = PublicGroup::new("0xg".into(), "u".into(), "0xa".into(), "G".into(), Utc::now());
+        store.upsert_group(&group).await.unwrap();
+        let inserted = store.insert_message(message("0xg", "n"), signature()).await.unwrap();
+        let deleted = store.delete_message(inserted.message.id, "0xmod").await.unwrap().unwrap();
+        assert!(deleted.deleted_at.is_some());
+        assert_eq!(deleted.deleted_by.as_deref(), Some("0xmod"));
+        assert!(store.delete_message(Uuid::new_v4(), "0xmod").await.unwrap().is_none());
+    }
+}

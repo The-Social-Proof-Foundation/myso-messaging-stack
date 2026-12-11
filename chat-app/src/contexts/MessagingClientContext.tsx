@@ -256,6 +256,15 @@ export function useMessagingClientInitError(): string | null {
 }
 
 /** Address that holds group membership and send/read caps (the messaging signer). */
+/** The messaging client and signer once signed in, or nulls: public pages render signed out. */
+export function useOptionalMessaging(): { client: MessagingClient | null; signer: Signer | null } {
+  const ctx = useContext(MessagingClientContext);
+  if (!ctx) {
+    throw new Error('useOptionalMessaging must be used within <MessagingClientProvider>');
+  }
+  return { client: ctx.client ?? null, signer: ctx.signer ?? null };
+}
+
 export function useMessagingMemberAddress(): string | undefined {
   const ctx = useContext(MessagingClientContext);
   if (!ctx) {

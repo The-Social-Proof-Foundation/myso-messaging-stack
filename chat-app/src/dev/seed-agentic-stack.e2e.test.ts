@@ -1,6 +1,6 @@
 import {describe, expect, it} from 'vitest';
 import {Transaction} from '@socialproof/myso/transactions';
-import {Ed25519Keypair} from '@socialproof/myso/keypairs/ed25519';
+import {MLDSA65Keypair} from '@socialproof/myso/keypairs/mldsa65';
 import type {ClientWithCoreApi} from '@socialproof/myso/client';
 
 import {deriveAgentKeypair} from '../lib/agents/legacy-agent-keys';
@@ -47,7 +47,7 @@ const SOCIAL_URL = (ENV.VITE_SOCIAL_SERVER_URL ?? 'http://127.0.0.1:9126').repla
 /** Messenger preset, because agent messaging groups need `CAP_MESSAGE_SEND`. */
 const SEED_PRESET = CAPABILITY_PRESETS.find((preset) => preset.id === 'messenger')!;
 
-function humanKeypair(): Ed25519Keypair {
+function humanKeypair(): MLDSA65Keypair {
   const hex = ENV.SEED_HUMAN_SECRET_KEY;
   if (!hex || hex.length !== 64) {
     throw new Error('SEED_HUMAN_SECRET_KEY must be the 32-byte hex secret of a funded wallet.');
@@ -56,7 +56,7 @@ function humanKeypair(): Ed25519Keypair {
   for (let i = 0; i < 32; i += 1) {
     seed[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   }
-  return Ed25519Keypair.fromSecretKey(seed);
+  return MLDSA65Keypair.fromSecretKey(seed);
 }
 
 async function memoryAccountId(address: string): Promise<string> {

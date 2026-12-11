@@ -731,6 +731,22 @@ impl StorageAdapter for InMemoryStorage {
         Ok(next)
     }
 
+    async fn list_wallets_with_notification_mode(
+        &self,
+        group_id: &str,
+        mode: &str,
+    ) -> StorageResult<Vec<String>> {
+        let map = self
+            .conversation_preferences
+            .read()
+            .map_err(|e| StorageError::OperationFailed(format!("Lock poisoned: {}", e)))?;
+        Ok(map
+            .iter()
+            .filter(|((group, _), prefs)| group == group_id && prefs.notification_mode == mode)
+            .map(|((_, wallet), _)| wallet.clone())
+            .collect())
+    }
+
     async fn list_notification_modes(
         &self,
         group_id: &str,

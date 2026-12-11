@@ -25,6 +25,20 @@ export const GroupHandleRegistry = new MoveStruct({
 		group_to_handle: table.Table,
 	},
 });
+export const GroupHandleSet = new MoveStruct({
+	name: `${$moduleName}::GroupHandleSet`,
+	fields: {
+		group_id: bcs.Address,
+		handle: bcs.string(),
+	},
+});
+export const GroupHandleCleared = new MoveStruct({
+	name: `${$moduleName}::GroupHandleCleared`,
+	fields: {
+		group_id: bcs.Address,
+		handle: bcs.string(),
+	},
+});
 export interface LookupGroupByHandleArguments {
 	registry: RawTransactionArgument<string>;
 	handle: RawTransactionArgument<string>;

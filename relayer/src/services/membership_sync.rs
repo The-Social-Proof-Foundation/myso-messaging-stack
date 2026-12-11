@@ -39,11 +39,13 @@ use super::event_parser::{
     parse_agent_detection_event, parse_agent_group_created_event, parse_ai_credit_approval_event,
     parse_follow_changed_event, parse_messaging_config_updated_event, parse_myso_event,
     parse_org_invitation_chain_event, parse_org_memory_permission_chain_event,
-    parse_paid_message_sent_event, parse_paid_policy_updated_event, AgentDetectionEvent,
-    AiCreditApprovalEvent, GroupsEvent, OrgInvitationChainEvent, OrgMemoryPermissionChainEvent,
+    parse_paid_message_sent_event, parse_paid_policy_updated_event, parse_public_group_event,
+    AgentDetectionEvent, AiCreditApprovalEvent, GroupsEvent, OrgInvitationChainEvent,
+    OrgMemoryPermissionChainEvent, PublicGroupChainEvent,
 };
 use super::message_gate::MessageGateService;
 use super::messaging_config::{MessagingConfigCache, MessagingConfigSnapshot};
+use super::public_groups::PublicGroupRegistry;
 use super::push::PushService;
 use super::realtime::{notify_user_feed_event, DiscoveryReason, RealtimeHub, UserFeedEvent};
 use super::system_objects::{is_system_object, system_object_addresses};
@@ -258,6 +260,15 @@ fn is_regenesis_rewind(last: u64, cursor: u64) -> bool {
     cursor < last / 2
 }
 
+fn groups_event_group_id(event: &GroupsEvent) -> &str {
+    match event {
+        GroupsEvent::MemberAdded { group_id, .. }
+        | GroupsEvent::MemberRemoved { group_id, .. }
+        | GroupsEvent::PermissionsGranted { group_id, .. }
+        | GroupsEvent::PermissionsRevoked { group_id, .. } => group_id,
+    }
+}
+
 pub struct MembershipSyncService {
     myso_rpc_url: String,
     groups_package_id: String,
@@ -283,6 +294,8 @@ pub struct MembershipSyncService {
     inline_realtime_publish: bool,
     /// Debounced join notify shared with HTTP create_message cancel path.
     begin_chat_notify: BeginChatNotify,
+    /// Public-group mirror; public groups skip join/leave system messages and invite notify.
+    public_groups: Arc<PublicGroupRegistry>,
     last_cursor: Option<u64>,
     /// `MEMBERSHIP_REBUILD_FROM_EVENTS`: on the next connect, replay only the checkpoints
     /// that carry group membership events (found via GraphQL) instead of the whole chain.
@@ -304,6 +317,7 @@ impl MembershipSyncService {
         realtime_hub: Arc<RealtimeHub>,
         push_service: PushService,
         begin_chat_notify: BeginChatNotify,
+        public_groups: Arc<PublicGroupRegistry>,
     ) -> Self {
         let last_cursor = membership_store.get_last_checkpoint_cursor();
         info!(
@@ -341,6 +355,7 @@ impl MembershipSyncService {
                 crate::storage::StorageType::Postgres(_)
             ),
             begin_chat_notify,
+            public_groups,
             last_cursor,
             rebuild_from_events: env_flag(std::env::var("MEMBERSHIP_REBUILD_FROM_EVENTS").ok().as_deref()),
             graphql_url: std::env::var("MYSO_GRAPHQL_URL")
@@ -696,6 +711,27 @@ impl MembershipSyncService {
             tip
         );
 
+        // Public groups first, so the membership pass below already knows which groups are
+        // public and skips their join/leave system messages.
+        let mut public_checkpoints = std::collections::BTreeSet::new();
+        for event_type in [
+            format!("{}::public_group", self.messaging_package_id),
+            format!("{}::group_handle_registry", self.messaging_package_id),
+            format!("{}::messaging::GroupNameUpdated", self.messaging_package_id),
+            format!("{}::messaging::GroupDataUpdated", self.messaging_package_id),
+        ] {
+            public_checkpoints.extend(fetch_event_checkpoints(&url, &event_type).await?);
+        }
+        if !public_checkpoints.is_empty() {
+            info!(
+                "Membership rebuild: replaying {} checkpoints with public-group events",
+                public_checkpoints.len()
+            );
+            for seq in public_checkpoints.into_iter().filter(|seq| *seq <= tip) {
+                self.replay_checkpoints(ledger, seq, seq + 1).await?;
+            }
+        }
+
         let mut applied = 0usize;
         let mut start = 0usize;
         while start < events.len() {
@@ -719,6 +755,7 @@ impl MembershipSyncService {
             }
             for indexed in tx_events {
                 if let Some(groups_event) = parse_myso_event(&indexed.event, &self.groups_package_id) {
+                    let is_public = self.public_groups.is_public(groups_event_group_id(&groups_event));
                     self.apply_event(
                         &groups_event,
                         &creators_in_tx,
@@ -726,6 +763,7 @@ impl MembershipSyncService {
                         indexed.event_index,
                         &indexed.tx_sender,
                         indexed.timestamp,
+                        is_public,
                     )
                     .await;
                     applied += 1;
@@ -951,6 +989,24 @@ impl MembershipSyncService {
                 }
             }
 
+            // Public groups created in this tx: their creator's membership events come before
+            // `PublicGroupCreated`, so the registry doesn't know them yet.
+            let public_in_tx: HashSet<String> = events
+                .iter()
+                .filter_map(|event| {
+                    match parse_public_group_event(
+                        event,
+                        &self.messaging_package_id,
+                        &self.groups_package_id,
+                    ) {
+                        Some(PublicGroupChainEvent::Created { group_id, .. }) => {
+                            Some(group_id.to_ascii_lowercase())
+                        }
+                        _ => None,
+                    }
+                })
+                .collect();
+
             let tx_digest = transaction.digest.clone().unwrap_or_default();
             let tx_sender = transaction
                 .transaction
@@ -960,6 +1016,9 @@ impl MembershipSyncService {
 
             for (event_index, event) in events.iter().enumerate() {
                 if let Some(groups_event) = parse_myso_event(event, &self.groups_package_id) {
+                    let group_id = groups_event_group_id(&groups_event);
+                    let is_public = public_in_tx.contains(&group_id.to_ascii_lowercase())
+                        || self.public_groups.is_public(group_id);
                     self.apply_event(
                         &groups_event,
                         &creators_in_tx,
@@ -967,9 +1026,30 @@ impl MembershipSyncService {
                         event_index,
                         &tx_sender,
                         checkpoint_ts,
+                        is_public,
                     )
                     .await;
                     events_processed += 1;
+                }
+
+                if let Some(public_event) = parse_public_group_event(
+                    event,
+                    &self.messaging_package_id,
+                    &self.groups_package_id,
+                ) {
+                    let membership = self.membership_store.clone();
+                    let group_id = public_event.group_id().to_string();
+                    self.public_groups
+                        .apply(
+                            &public_event,
+                            &self.system_object_addrs,
+                            move || {
+                                i64::try_from(membership.list_member_addresses(&group_id).len())
+                                    .unwrap_or(i64::MAX)
+                            },
+                            checkpoint_ts,
+                        )
+                        .await;
                 }
 
                 if let Some(agent_created) =
@@ -1139,6 +1219,7 @@ impl MembershipSyncService {
         event_index: usize,
         tx_sender: &str,
         checkpoint_ts: chrono::DateTime<Utc>,
+        is_public: bool,
     ) {
         match event {
             GroupsEvent::MemberAdded { group_id, member } => {
@@ -1157,6 +1238,8 @@ impl MembershipSyncService {
                 let reason = if Self::is_group_creator(creators_in_tx, group_id, member, tx_sender)
                 {
                     DiscoveryReason::Created
+                } else if is_public {
+                    DiscoveryReason::Joined
                 } else {
                     DiscoveryReason::Invited
                 };
@@ -1188,6 +1271,10 @@ impl MembershipSyncService {
                     group_id: group_id.clone(),
                 })
                 .await;
+                // Thousands of joins and leaves would bury a public group's timeline.
+                if is_public {
+                    return;
+                }
 
                 let sender_is_member =
                     !tx_sender.is_empty() && tx_sender.eq_ignore_ascii_case(member);
@@ -1252,7 +1339,10 @@ impl MembershipSyncService {
                 }
                 // First recognized messaging permission → human join (including creator).
                 // Clients coalesce adjacent member_joined rows into "A and B joined…".
-                if !had_messaging && !is_system_object(member, &self.system_object_addrs) {
+                if !is_public
+                    && !had_messaging
+                    && !is_system_object(member, &self.system_object_addrs)
+                {
                     let key = format!("{tx_digest}:{event_index}:member_joined");
                     let is_creator =
                         Self::is_group_creator(creators_in_tx, group_id, member, tx_sender);

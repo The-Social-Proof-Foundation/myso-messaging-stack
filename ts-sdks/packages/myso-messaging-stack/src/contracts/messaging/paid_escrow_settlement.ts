@@ -11,9 +11,10 @@
  * platform share is combined with the ecosystem share and sent to
  * `ecosystem_fee_recipient` (wallet paid DMs with no associated platform).
  *
- * Uses `transfer::public_transfer` to fee recipients, or
- * `social_contracts::platform::fund_platform_treasury_from_coin` when settling
- * via `reply_to_paid_message_claim_settled_with_platform`.
+ * Uses `transfer::public_transfer` to fee recipients. Credits to the live
+ * `Platform` treasury balance require
+ * `social_contracts::platform::fund_platform_treasury_from_coin` (see
+ * `distribute_escrow_with_platform_treasury`).
  */
 
 import { MoveStruct, normalizeMoveArguments, type RawTransactionArgument } from '../utils/index.js';
@@ -160,6 +161,52 @@ export function distributeEscrowToRecipients(options: DistributeEscrowToRecipien
 			package: packageAddress,
 			module: 'paid_escrow_settlement',
 			function: 'distribute_escrow_to_recipients',
+			arguments: normalizeMoveArguments(options.arguments, argumentsTypes, parameterNames),
+		});
+}
+export interface DistributeEscrowWithPlatformTreasuryArguments {
+	config: RawTransactionArgument<string>;
+	escrowCoin: RawTransactionArgument<string>;
+	platform: RawTransactionArgument<string>;
+	ecosystemFeeRecipient: RawTransactionArgument<string>;
+	primaryRecipient: RawTransactionArgument<string>;
+}
+export interface DistributeEscrowWithPlatformTreasuryOptions {
+	package?: string;
+	arguments:
+		| DistributeEscrowWithPlatformTreasuryArguments
+		| [
+				config: RawTransactionArgument<string>,
+				escrowCoin: RawTransactionArgument<string>,
+				platform: RawTransactionArgument<string>,
+				ecosystemFeeRecipient: RawTransactionArgument<string>,
+				primaryRecipient: RawTransactionArgument<string>,
+		  ];
+}
+/**
+ * Splits `escrow_coin` per paid-message BPS and deposits the platform share into
+ * `Platform.treasury`.
+ */
+export function distributeEscrowWithPlatformTreasury(
+	options: DistributeEscrowWithPlatformTreasuryOptions,
+) {
+	const packageAddress = options.package ?? '@local-pkg/messaging';
+	const argumentsTypes = [null, null, null, 'address', 'address', '0x2::clock::Clock'] satisfies (
+		| string
+		| null
+	)[];
+	const parameterNames = [
+		'config',
+		'escrowCoin',
+		'platform',
+		'ecosystemFeeRecipient',
+		'primaryRecipient',
+	];
+	return (tx: Transaction) =>
+		tx.moveCall({
+			package: packageAddress,
+			module: 'paid_escrow_settlement',
+			function: 'distribute_escrow_with_platform_treasury',
 			arguments: normalizeMoveArguments(options.arguments, argumentsTypes, parameterNames),
 		});
 }

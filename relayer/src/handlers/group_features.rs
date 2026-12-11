@@ -41,10 +41,14 @@ pub struct PutPrefsBody {
     pub hide_online_presence: Option<bool>,
 }
 
-fn validate_notification_mode(mode: &str) -> Result<(), ApiError> {
-    match mode {
-        "all" | "none" => Ok(()),
-        _ => Err(ApiError::BadRequest(
+/// `mentions` only exists for public groups: the relayer can't read mentions in encrypted ones.
+fn validate_notification_mode(mode: &str, is_public: bool) -> Result<(), ApiError> {
+    match (mode, is_public) {
+        ("all" | "none", _) | ("mentions", true) => Ok(()),
+        (_, true) => Err(ApiError::BadRequest(
+            "notification_mode must be 'all', 'mentions' or 'none'".to_string(),
+        )),
+        (_, false) => Err(ApiError::BadRequest(
             "notification_mode must be 'all' or 'none'".to_string(),
         )),
     }
@@ -79,6 +83,16 @@ pub struct PostTypingBody {
 /// `typing.start` is rate-limited per (wallet, group); `typing.stop` always
 /// passes so a stop is never dropped. The event's TTL (`expires_at`) is the
 /// recovery mechanism when a stop never arrives.
+/// Per-member features that grow with members² and are off for public groups.
+fn reject_public(state: &AppState, group_id: &str, feature: &str) -> Result<(), ApiError> {
+    if state.public_groups.is_public(group_id) {
+        return Err(ApiError::BadRequest(format!(
+            "{feature} are not available in public groups"
+        )));
+    }
+    Ok(())
+}
+
 pub async fn post_typing(
     State(state): State<AppState>,
     Path(group_id): Path<String>,
@@ -87,7 +101,8 @@ pub async fn post_typing(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     ensure_group(&auth, &group_id)?;
 
-    if !state.realtime_enabled {
+    // Typing to thousands of readers costs more than it's worth; public groups don't show it.
+    if !state.realtime_enabled || state.public_groups.is_public(&group_id) {
         return Ok(Json(serde_json::json!({ "ok": true, "broadcast": false })));
     }
 
@@ -141,6 +156,7 @@ pub async fn get_group_presence(
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Json<Vec<PresenceEntry>>, ApiError> {
     ensure_group(&auth, &group_id)?;
+    reject_public(&state, &group_id, "per-member presence")?;
 
     let mut entries = Vec::new();
     for member in state.membership_store.list_member_addresses(&group_id) {
@@ -231,7 +247,12 @@ pub async fn post_receipts(
         .map_err(ApiError::from)?;
 
     if let Some(receipt) = updated {
-        if state.realtime_enabled && state.inline_realtime_publish {
+        // Public groups keep each member's own watermark (for unread counts) but never fan
+        // receipts out to the other members.
+        if state.realtime_enabled
+            && state.inline_realtime_publish
+            && !state.public_groups.is_public(&group_id)
+        {
             state.realtime_hub.publish_receipt(
                 &group_id,
                 ReceiptUpdatedEvent::new(group_id.clone(), &receipt),
@@ -253,6 +274,7 @@ pub async fn get_receipts(
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Json<GroupReceiptsResponse>, ApiError> {
     ensure_group(&auth, &group_id)?;
+    reject_public(&state, &group_id, "read receipts")?;
     let members = state
         .storage
         .list_group_receipts(&group_id)
@@ -293,18 +315,17 @@ pub async fn put_prefs(
         ));
     }
     if let Some(ref mode) = body.notification_mode {
-        validate_notification_mode(mode)?;
+        validate_notification_mode(mode, state.public_groups.is_public(&group_id))?;
     }
     if let Some(ref mode) = body.receipt_mode {
         validate_receipt_mode(mode)?;
     }
-    let previous_hide = state
+    let existing = state
         .storage
         .get_conversation_preferences(&group_id, auth.sender_address.as_str())
         .await
-        .map_err(ApiError::from)?
-        .unwrap_or_else(ConversationPreferences::defaults)
-        .hide_online_presence;
+        .map_err(ApiError::from)?;
+    let previous_hide = existing.is_some_and(|prefs| prefs.hide_online_presence);
     let prefs = state
         .storage
         .upsert_conversation_preferences(

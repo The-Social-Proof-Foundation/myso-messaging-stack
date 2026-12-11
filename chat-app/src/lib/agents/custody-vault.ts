@@ -7,13 +7,13 @@ import {
   type AgentKeyEnvelopeV1, type RecoveryRootWrapV1, type AnyRecoveryRootWrap,
   type CustodyPurpose, type AgentRegistrationIntent,
 } from '@socialproof/memory';
-import {Ed25519Keypair} from '@socialproof/myso/keypairs/ed25519';
+import {MLDSA65Keypair} from '@socialproof/myso/keypairs/mldsa65';
 import type {SubAgentRow} from './social-api';
 
 const ZERO = `0x${'0'.repeat(64)}`;
 
 export type VaultStatus = 'locked' | 'ready' | 'busy' | 'error';
-export type AgentSigningKey = {signal?:AbortSignal; platformId?:string; seed: Uint8Array; publicKey: Uint8Array; address: string; keypair: Ed25519Keypair};
+export type AgentSigningKey = {signal?:AbortSignal; platformId?:string; seed: Uint8Array; publicKey: Uint8Array; address: string; keypair: MLDSA65Keypair};
 type Ceremony = {ceremony_id: string; options: any; rp_id: string; credentials: {id: string; prfInput: string; active: boolean}[]};
 export type PasskeySummary = {id: string; active: boolean; prfInput: string};
 export type VaultIdentity = {accountId: string; owner: string};
@@ -472,7 +472,7 @@ export class CustodyVault {
         rootId: this.rootWrap!.rootId, keyId, organizationId: normalizeKeyAddress(organizationId), agentId: ZERO, publicKey: keyHex(key.publicKey), derivedAddress: key.address, revision: 1, intentHash: intent ? agentRegistrationIntentHash(intent) : '0'.repeat(64), registrationIntent:intent??null}, 'draft');
       this.assertCurrent(epoch); await this.api.putDraft(envelope); this.assertCurrent(epoch);
       if(intent) {await this.api.setIntent(envelope.keyId,intent);this.assertCurrent(epoch);}
-      const signing={...key,signal:this.controller.signal,keypair:Ed25519Keypair.fromSecretKey(key.seed)};
+      const signing={...key,signal:this.controller.signal,keypair:MLDSA65Keypair.fromSecretKey(key.seed)};
       this.keys.set(keyId,signing);
       return {envelope, key: signing};
     } catch (e) {key.seed.fill(0); throw e;}
@@ -492,7 +492,7 @@ export class CustodyVault {
     const policy = await this.verifyAgent(agent.agent_object_id, envelope); this.assertCurrent(epoch);
     const key = await decryptAgentKey(root, envelope);
     try {this.assertCurrent(epoch);} catch(e){key.seed.fill(0); throw e;}
-    const result = {...key, signal:this.controller.signal, platformId:policy ? policy.platformScope ?? undefined : undefined, keypair:Ed25519Keypair.fromSecretKey(key.seed)};
+    const result = {...key, signal:this.controller.signal, platformId:policy ? policy.platformScope ?? undefined : undefined, keypair:MLDSA65Keypair.fromSecretKey(key.seed)};
     this.keys.get(agent.agent_object_id)?.seed.fill(0); this.keys.set(agent.agent_object_id, result); return result;
   }
   async verifiedIntent(draft:AgentKeyEnvelopeV1):Promise<AgentRegistrationIntent|null> {
@@ -520,7 +520,7 @@ export class CustodyVault {
     if (draft.rootId !== this.rootWrap?.rootId || draft.accountId !== this.api.accountId || draft.owner !== normalizeKeyAddress(this.identity.owner) || draft.chain !== this.chain || draft.packageId !== this.packageId || draft.kind !== 'draft') throw new Error('Draft identity mismatch');
     const key = await decryptAgentKey(this.ready(), draft);
     try {this.assertCurrent(epoch);} catch(e){key.seed.fill(0); throw e;}
-    const signing={...key,signal:this.controller.signal,keypair:Ed25519Keypair.fromSecretKey(key.seed)};
+    const signing={...key,signal:this.controller.signal,keypair:MLDSA65Keypair.fromSecretKey(key.seed)};
     this.keys.set(draft.keyId,signing);return signing;
   }
   async importLegacy(agent: SubAgentRow, seed: Uint8Array) {

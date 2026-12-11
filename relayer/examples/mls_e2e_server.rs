@@ -9,6 +9,10 @@
 //!
 //! Prints `MLS_E2E_READY <port>` on stdout once listening. Membership can be changed at runtime
 //! with `POST /__test/members` `{ "group": "0x…", "add": ["0x…"], "remove": ["0x…"] }`.
+//!
+//! Public groups are enabled too: `POST /__test/public-groups`
+//! `{ "group": "0x…", "creator": "0x…", "name": "…", "handle": "…" }` stands in for
+//! `PublicGroupCreated` (and `GroupHandleSet`). Attachments use in-memory storage.
 
 use std::sync::Arc;
 
@@ -22,6 +26,15 @@ use messaging_relayer::{
     storage::{create_storage, StorageType},
 };
 use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct PublicGroupSeed {
+    group: String,
+    creator: String,
+    name: String,
+    #[serde(default)]
+    handle: Option<String>,
+}
 
 #[derive(Deserialize)]
 struct MemberChange {
@@ -46,16 +59,21 @@ async fn main() {
         }
     }
     let store = membership.clone() as Arc<dyn MembershipStore>;
-    let config = Config::default();
+    let config = Config {
+        public_groups_enabled: true,
+        ..Config::default()
+    };
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-    let state = AppState::new_for_tests(
+    let mut state = AppState::new_for_tests(
         create_storage(StorageType::InMemory),
         tx,
         store.clone(),
         BlockCheckService::from_config(&config),
         PushService::from_config(&config),
     );
+    state.attachment_store = Some(Arc::new(messaging_relayer::archive::MemoryObjectStore::new()));
     let auth = AuthState { membership_store: store, config: config.clone() };
+    let public_groups = state.public_groups.clone();
 
     let control = {
         let membership = membership.clone();
@@ -76,7 +94,42 @@ async fn main() {
             }),
         )
     };
-    let app = build_router(state, auth, &config).merge(control);
+    let public_control = Router::new().route(
+        "/__test/public-groups",
+        post(move |Json(seed): Json<PublicGroupSeed>| {
+            let registry = public_groups.clone();
+            async move {
+                use messaging_relayer::services::event_parser::PublicGroupChainEvent;
+                let group_id = seed.group.to_lowercase();
+                let none = std::collections::HashSet::new();
+                registry
+                    .apply(
+                        &PublicGroupChainEvent::Created {
+                            group_id: group_id.clone(),
+                            creator: seed.creator.to_lowercase(),
+                            name: seed.name,
+                            uuid: group_id.clone(),
+                        },
+                        &none,
+                        || 0,
+                        chrono::Utc::now(),
+                    )
+                    .await;
+                if let Some(handle) = seed.handle {
+                    registry
+                        .apply(
+                            &PublicGroupChainEvent::HandleSet { group_id, handle },
+                            &none,
+                            || 0,
+                            chrono::Utc::now(),
+                        )
+                        .await;
+                }
+                Json(serde_json::json!({ "ok": true }))
+            }
+        }),
+    );
+    let app = build_router(state, auth, &config).merge(control).merge(public_control);
 
     let port: u16 = std::env::var("MLS_E2E_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(0);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("bind");

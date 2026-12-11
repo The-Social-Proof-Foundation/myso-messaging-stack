@@ -28,6 +28,16 @@ pub enum ApiError {
     Forbidden(String),
     /// Upload over the size cap (413, code PAYLOAD_TOO_LARGE)
     PayloadTooLarge(String),
+    /// Over a rate limit, slow mode or spam threshold (429 with `Retry-After`).
+    TooManyRequests {
+        code: &'static str,
+        retry_after_secs: u64,
+    },
+    /// 403 with a machine-readable code (e.g. `PQ_SIGNATURE_REQUIRED`).
+    ForbiddenWithCode {
+        code: &'static str,
+        message: String,
+    },
     /// DM blocked by social graph (403, code BLOCKED)
     Blocked,
     /// Paid-DM gate: recipient requires on-chain escrow before a first message
@@ -53,7 +63,28 @@ struct ErrorResponse {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let ApiError::TooManyRequests {
+            code,
+            retry_after_secs,
+        } = self
+        {
+            let body = Json(serde_json::json!({
+                "error": "Too many requests",
+                "code": code,
+                "retry_after": retry_after_secs,
+            }));
+            let mut response = (StatusCode::TOO_MANY_REQUESTS, body).into_response();
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from(retry_after_secs),
+            );
+            return response;
+        }
         let (status, message, code, min_cost, recipient) = match self {
+            ApiError::TooManyRequests { .. } => unreachable!("handled above"),
+            ApiError::ForbiddenWithCode { code, message } => {
+                (StatusCode::FORBIDDEN, message, Some(code.to_string()), None, None)
+            }
             ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, msg, None, None, None),
             ApiError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg, None, None, None),
             ApiError::Conflict(msg) => (StatusCode::CONFLICT, msg, None, None, None),

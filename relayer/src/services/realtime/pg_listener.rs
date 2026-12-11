@@ -8,15 +8,19 @@ use tracing::{info, warn};
 
 use super::{
     GroupDiscoveredNotifyEvent, GroupHiddenNotifyEvent, MessageCreatedEvent, MessageDeletedEvent,
-    MessageEditedEvent, PresenceChangedSignal, PresenceUpdatedEvent,
+    MessageEditedEvent, PresenceChangedSignal, PresenceUpdatedEvent, PublicMessageNotifyEvent,
     ReadStateUpdatedEvent, ReceiptUpdatedEvent, RealtimeHub, TypingEvent, UserFeedEvent,
     WorkflowItemWireEvent, GROUP_DISCOVERED_EVENT_TYPE, GROUP_HIDDEN_EVENT_TYPE,
     MESSAGE_CREATED_EVENT_TYPE, MESSAGE_DELETED_EVENT_TYPE, MESSAGE_EDITED_EVENT_TYPE,
     MESSAGE_EVENTS_CHANNEL, PRESENCE_CHANGED_SIGNAL_TYPE, READ_STATE_UPDATED_EVENT_TYPE,
+    PublicFrame, PUBLIC_MESSAGE_CREATED_EVENT_TYPE, PUBLIC_MESSAGE_DELETED_EVENT_TYPE,
+    PUBLIC_MESSAGE_RESTORED_EVENT_TYPE,
     RECEIPT_UPDATED_EVENT_TYPE, TYPING_START_EVENT_TYPE,
     TYPING_STOP_EVENT_TYPE, WORKFLOW_ITEM_CREATED_EVENT_TYPE, WORKFLOW_ITEM_UPDATED_EVENT_TYPE,
 };
 use crate::auth::MembershipStore;
+use crate::handlers::public_groups::PublicMessageResponse;
+use crate::services::public_groups::PublicGroupRegistry;
 use crate::storage::StorageAdapter;
 
 pub struct PgListenerService {
@@ -26,6 +30,7 @@ pub struct PgListenerService {
     /// Presence fan-out: each instance expands wallet-level `presence.changed`
     /// signals to group channels through its own membership store.
     membership_store: Arc<dyn MembershipStore>,
+    public_groups: Arc<PublicGroupRegistry>,
 }
 
 impl PgListenerService {
@@ -34,12 +39,14 @@ impl PgListenerService {
         storage: Arc<dyn StorageAdapter>,
         hub: Arc<RealtimeHub>,
         membership_store: Arc<dyn MembershipStore>,
+        public_groups: Arc<PublicGroupRegistry>,
     ) -> Self {
         Self {
             database_url,
             storage,
             hub,
             membership_store,
+            public_groups,
         }
     }
 
@@ -122,6 +129,40 @@ impl PgListenerService {
                         warn!("failed to load edited message for realtime fan-out: {err}");
                     }
                 }
+                Some(
+                    PUBLIC_MESSAGE_CREATED_EVENT_TYPE
+                    | PUBLIC_MESSAGE_DELETED_EVENT_TYPE
+                    | PUBLIC_MESSAGE_RESTORED_EVENT_TYPE,
+                ) => {
+                    let event: PublicMessageNotifyEvent = match serde_json::from_str(payload) {
+                        Ok(event) => event,
+                        Err(err) => {
+                            warn!("invalid NOTIFY payload on {MESSAGE_EVENTS_CHANNEL}: {err}");
+                            continue;
+                        }
+                    };
+                    match self.public_groups.store().get_message(event.message_id).await {
+                        Ok(Some(message)) => {
+                            let Some(frame) = PublicFrame::from_event_type(&event.event_type) else {
+                                continue;
+                            };
+                            if frame == PublicFrame::Created {
+                                self.public_groups.note_message(
+                                    &message.group_id,
+                                    message.seq,
+                                    message.created_at,
+                                );
+                            }
+                            self.hub.publish_public_message(
+                                &event.group_id,
+                                frame,
+                                PublicMessageResponse::from(message),
+                            );
+                        }
+                        Ok(None) => warn!("public message {} not found for fan-out", event.message_id),
+                        Err(err) => warn!("failed to load public message for fan-out: {err}"),
+                    }
+                }
                 Some(RECEIPT_UPDATED_EVENT_TYPE) => {
                     let event: ReceiptUpdatedEvent = match serde_json::from_str(payload) {
                         Ok(event) => event,
@@ -168,6 +209,10 @@ impl PgListenerService {
                         }
                     };
                     for group_id in self.membership_store.groups_for_member(&signal.member) {
+                        // Public groups show an aggregate online count, not per-member presence.
+                        if self.public_groups.is_public(&group_id) {
+                            continue;
+                        }
                         let online = if signal.online {
                             match self
                                 .storage

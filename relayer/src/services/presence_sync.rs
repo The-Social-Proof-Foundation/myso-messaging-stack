@@ -175,6 +175,10 @@ async fn broadcast_presence(state: &AppState, wallet: &str, online: bool) {
     if state.inline_realtime_publish {
         // Single-instance (in-memory) mode: fan out locally, prefs-filtered.
         for group_id in state.membership_store.groups_for_member(wallet) {
+            // Public groups show an aggregate online count, not per-member presence.
+            if state.public_groups.is_public(&group_id) {
+                continue;
+            }
             let effective = if online {
                 shares_online_in_group(state, &group_id, wallet).await
             } else {

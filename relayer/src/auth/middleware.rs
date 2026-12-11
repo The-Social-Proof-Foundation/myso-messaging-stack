@@ -84,18 +84,74 @@ pub async fn auth_middleware(
         _ => return next.run(request).await,
     };
 
-    // Split request into parts (headers, uri, etc.) and body
     let (parts, body) = request.into_parts();
+    let (auth_context, body_bytes) = match authenticate(&state, &parts, body, &method).await {
+        Ok(authenticated) => authenticated,
+        Err(response) => return response,
+    };
+    let group_id = auth_context
+        .authorized_group
+        .clone()
+        .expect("authenticate sets the group");
 
+    // 10. Check permission in membership store
+    if !state
+        .membership_store
+        .has_permission(&group_id, &auth_context.sender_address, required_permission)
+    {
+        return auth_error_response(
+            StatusCode::FORBIDDEN,
+            AuthError::NotGroupMember {
+                address: auth_context.sender_address,
+                group_id,
+            },
+        );
+    }
+
+    let mut request = Request::from_parts(parts, Body::from(body_bytes));
+    request.extensions_mut().insert(auth_context);
+    next.run(request).await
+}
+
+/// Verifies who signed the request but not their group permissions: handlers behind it check
+/// permissions themselves (public groups, where e.g. authors delete their own messages without
+/// `MessagingDeleter`). `AuthContext.authorized_group` is the group the request names.
+pub async fn signed_request_middleware(
+    State(state): State<AuthState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let method = request.method().clone();
+    if !matches!(method, Method::GET | Method::POST | Method::PUT | Method::DELETE) {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let (auth_context, body_bytes) = match authenticate(&state, &parts, body, &method).await {
+        Ok(authenticated) => authenticated,
+        Err(response) => return response,
+    };
+    let mut request = Request::from_parts(parts, Body::from(body_bytes));
+    request.extensions_mut().insert(auth_context);
+    next.run(request).await
+}
+
+/// Steps 1–9: reads the auth headers and fields, checks the timestamp and verifies that the
+/// signature belongs to `sender_address`. Returns the context and the body bytes to replay.
+async fn authenticate(
+    state: &AuthState,
+    parts: &axum::http::request::Parts,
+    body: Body,
+    method: &Method,
+) -> Result<(AuthContext, axum::body::Bytes), Response> {
     // 1. Extract signature from X-Signature header
     let signature_hex = match get_header(&parts.headers, "x-signature") {
         Some(v) => v,
         None => {
-            return error_response(
+            return Err(error_response(
                 StatusCode::UNAUTHORIZED,
                 "Missing X-Signature header",
                 "MISSING_SIGNATURE",
-            );
+            ));
         }
     };
 
@@ -103,11 +159,11 @@ pub async fn auth_middleware(
     let public_key_hex = match get_header(&parts.headers, "x-public-key") {
         Some(v) => v,
         None => {
-            return error_response(
+            return Err(error_response(
                 StatusCode::UNAUTHORIZED,
                 "Missing X-Public-Key header",
                 "MISSING_PUBLIC_KEY",
-            );
+            ));
         }
     };
 
@@ -115,27 +171,27 @@ pub async fn auth_middleware(
     let public_key_with_flag = match hex::decode(strip_hex_prefix(&public_key_hex)) {
         Ok(bytes) => bytes,
         Err(e) => {
-            return auth_error_response(
+            return Err(auth_error_response(
                 StatusCode::UNAUTHORIZED,
                 AuthError::InvalidPublicKeyFormat(e.to_string()),
-            );
+            ));
         }
     };
 
     // Scheme flag + key (Ed25519, Secp256k1, Secp256r1), or `05` for a zkLogin signature.
     let request_key = match parse_request_key(&public_key_with_flag) {
         Ok(key) => key,
-        Err(e) => return auth_error_response(StatusCode::UNAUTHORIZED, e),
+        Err(e) => return Err(auth_error_response(StatusCode::UNAUTHORIZED, e)),
     };
 
     // 4. Decode signature from hex
     let signature_bytes = match hex::decode(strip_hex_prefix(&signature_hex)) {
         Ok(bytes) => bytes,
         Err(e) => {
-            return auth_error_response(
+            return Err(auth_error_response(
                 StatusCode::UNAUTHORIZED,
                 AuthError::InvalidSignatureFormat(e.to_string()),
-            );
+            ));
         }
     };
 
@@ -143,11 +199,11 @@ pub async fn auth_middleware(
     let body_bytes = match body.collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(_) => {
-            return error_response(
+            return Err(error_response(
                 StatusCode::BAD_REQUEST,
                 "Failed to read request body",
                 "BODY_READ_ERROR",
-            );
+            ));
         }
     };
 
@@ -155,16 +211,16 @@ pub async fn auth_middleware(
     //    (not body emptiness — a GET with a stray body must not use body auth).
     //    - POST/PUT: auth fields in JSON body; signed message = raw body bytes
     //    - GET/DELETE: auth fields in headers; signed message = canonical string
-    let use_body_auth = matches!(method, Method::POST | Method::PUT);
+    let use_body_auth = matches!(*method, Method::POST | Method::PUT);
     let (group_id, sender_address, timestamp, message_bytes) = if use_body_auth {
         let body_auth: BodyAuthFields = match serde_json::from_slice(&body_bytes) {
             Ok(fields) => fields,
             Err(e) => {
-                return error_response(
+                return Err(error_response(
                     StatusCode::BAD_REQUEST,
                     &format!("Invalid request body: {}", e),
                     "INVALID_BODY",
-                );
+                ));
             }
         };
 
@@ -180,41 +236,41 @@ pub async fn auth_middleware(
         let sender_address = match get_header(&parts.headers, "x-sender-address") {
             Some(v) => v,
             None => {
-                return error_response(
+                return Err(error_response(
                     StatusCode::UNAUTHORIZED,
                     "Missing X-Sender-Address header",
                     "MISSING_SENDER_ADDRESS",
-                );
+                ));
             }
         };
         let timestamp_str = match get_header(&parts.headers, "x-timestamp") {
             Some(v) => v,
             None => {
-                return error_response(
+                return Err(error_response(
                     StatusCode::UNAUTHORIZED,
                     "Missing X-Timestamp header",
                     "MISSING_TIMESTAMP",
-                );
+                ));
             }
         };
         let group_id = match get_header(&parts.headers, "x-group-id") {
             Some(v) => v,
             None => {
-                return error_response(
+                return Err(error_response(
                     StatusCode::UNAUTHORIZED,
                     "Missing X-Group-Id header",
                     "MISSING_GROUP_ID",
-                );
+                ));
             }
         };
         let timestamp: i64 = match timestamp_str.parse() {
             Ok(t) => t,
             Err(_) => {
-                return error_response(
+                return Err(error_response(
                     StatusCode::BAD_REQUEST,
                     "Invalid X-Timestamp header: must be a unix timestamp",
                     "INVALID_TIMESTAMP",
-                );
+                ));
             }
         };
 
@@ -228,7 +284,7 @@ pub async fn auth_middleware(
 
     // 7. Validate timestamp (replay protection)
     if let Err(e) = validate_timestamp(timestamp, state.config.request_ttl_seconds) {
-        return auth_error_response(StatusCode::UNAUTHORIZED, e);
+        return Err(auth_error_response(StatusCode::UNAUTHORIZED, e));
     }
 
     // 8-9. Verify the signature and that it belongs to sender_address
@@ -240,7 +296,7 @@ pub async fn auth_middleware(
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!("Signature verification failed: {}", e);
-                return auth_error_response(StatusCode::UNAUTHORIZED, e);
+                return Err(auth_error_response(StatusCode::UNAUTHORIZED, e));
             }
         };
 
@@ -248,33 +304,17 @@ pub async fn auth_middleware(
     let group_id = group_id.to_ascii_lowercase();
     let sender_address = sender_address.to_ascii_lowercase();
 
-    // 10. Check permission in membership store
-    if !state
-        .membership_store
-        .has_permission(&group_id, &sender_address, required_permission)
-    {
-        return auth_error_response(
-            StatusCode::FORBIDDEN,
-            AuthError::NotGroupMember {
-                address: sender_address,
-                group_id,
-            },
-        );
-    }
-
-    let auth_context = AuthContext {
-        sender_address: sender_address.clone(),
-        public_key: verified.public_key,
-        scheme: verified.scheme,
-        authorized_group: Some(group_id.clone()),
-        zklogin: verified.zklogin,
-        multisig: verified.multisig,
-    };
-
-    // Reconstruct request with original body and auth context, then forward to handler
-    let mut request = Request::from_parts(parts, Body::from(body_bytes));
-    request.extensions_mut().insert(auth_context);
-    next.run(request).await
+    Ok((
+        AuthContext {
+            sender_address,
+            public_key: verified.public_key,
+            scheme: verified.scheme,
+            authorized_group: Some(group_id),
+            zklogin: verified.zklogin,
+            multisig: verified.multisig,
+        },
+        body_bytes,
+    ))
 }
 
 /// Creates an error response for auth failures.

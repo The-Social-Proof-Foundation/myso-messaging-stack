@@ -80,6 +80,21 @@ export const MessagingNamespace = new MoveStruct({
 		id: bcs.Address,
 	},
 });
+export const GroupNameUpdated = new MoveStruct({
+	name: `${$moduleName}::GroupNameUpdated`,
+	fields: {
+		group_id: bcs.Address,
+		name: bcs.string(),
+	},
+});
+export const GroupDataUpdated = new MoveStruct({
+	name: `${$moduleName}::GroupDataUpdated`,
+	fields: {
+		group_id: bcs.Address,
+		key: bcs.string(),
+		value: bcs.option(bcs.string()),
+	},
+});
 export const AgentGroupCreated = new MoveStruct({
 	name: `${$moduleName}::AgentGroupCreated`,
 	fields: {
@@ -94,6 +109,46 @@ export const AgentGroupCreated = new MoveStruct({
 		created_at: bcs.u64(),
 	},
 });
+export const AgentRoomBound = new MoveStruct({
+	name: `${$moduleName}::AgentRoomBound`,
+	fields: {
+		group_id: bcs.Address,
+		room_kind: bcs.u8(),
+		task_id: bcs.option(bcs.Address),
+		creator_actor: bcs.Address,
+		creator_principal: bcs.Address,
+		organization_id: bcs.option(bcs.Address),
+		created_at_ms: bcs.u64(),
+	},
+});
+export const AgentRoomTaskBound = new MoveStruct({
+	name: `${$moduleName}::AgentRoomTaskBound`,
+	fields: {
+		group_id: bcs.Address,
+		task_id: bcs.Address,
+		binder_actor: bcs.Address,
+		binder_principal: bcs.Address,
+		organization_id: bcs.option(bcs.Address),
+		bound_at_ms: bcs.u64(),
+	},
+});
+export interface CreateGenesisObjectsOptions {
+	package?: string;
+	arguments?: [];
+}
+/**
+ * Create and share the messaging singletons. Called once from genesis. A normal
+ * user transaction aborts because the sender is not `@0x0`.
+ */
+export function createGenesisObjects(options: CreateGenesisObjectsOptions = {}) {
+	const packageAddress = options.package ?? '@local-pkg/messaging';
+	return (tx: Transaction) =>
+		tx.moveCall({
+			package: packageAddress,
+			module: 'messaging',
+			function: 'create_genesis_objects',
+		});
+}
 export interface CreateGroupArguments {
 	version: RawTransactionArgument<string>;
 	namespace: RawTransactionArgument<string>;
@@ -181,6 +236,68 @@ export function createGroup(options: CreateGroupOptions) {
 			package: packageAddress,
 			module: 'messaging',
 			function: 'create_group',
+			arguments: normalizeMoveArguments(options.arguments, argumentsTypes, parameterNames),
+		});
+}
+export interface BindAgentRoomToTaskArguments {
+	version: RawTransactionArgument<string>;
+	groupManager: RawTransactionArgument<string>;
+	group: RawTransactionArgument<string>;
+	task: RawTransactionArgument<string>;
+	blockList: RawTransactionArgument<string>;
+	platform: RawTransactionArgument<string>;
+	memoryConfig: RawTransactionArgument<string>;
+	memoryAccount: RawTransactionArgument<string>;
+}
+export interface BindAgentRoomToTaskOptions {
+	package?: string;
+	arguments:
+		| BindAgentRoomToTaskArguments
+		| [
+				version: RawTransactionArgument<string>,
+				groupManager: RawTransactionArgument<string>,
+				group: RawTransactionArgument<string>,
+				task: RawTransactionArgument<string>,
+				blockList: RawTransactionArgument<string>,
+				platform: RawTransactionArgument<string>,
+				memoryConfig: RawTransactionArgument<string>,
+				memoryAccount: RawTransactionArgument<string>,
+		  ];
+}
+/**
+ * Completes the reverse side of a task-room link after task creation. The task
+ * must already point at this exact room, the caller must act for a task party, and
+ * both task principals must be able to read the room. Repeating the same bind is
+ * safe; rebinding is rejected.
+ */
+export function bindAgentRoomToTask(options: BindAgentRoomToTaskOptions) {
+	const packageAddress = options.package ?? '@local-pkg/messaging';
+	const argumentsTypes = [
+		null,
+		null,
+		null,
+		null,
+		null,
+		null,
+		null,
+		null,
+		'0x2::clock::Clock',
+	] satisfies (string | null)[];
+	const parameterNames = [
+		'version',
+		'groupManager',
+		'group',
+		'task',
+		'blockList',
+		'platform',
+		'memoryConfig',
+		'memoryAccount',
+	];
+	return (tx: Transaction) =>
+		tx.moveCall({
+			package: packageAddress,
+			module: 'messaging',
+			function: 'bind_agent_room_to_task',
 			arguments: normalizeMoveArguments(options.arguments, argumentsTypes, parameterNames),
 		});
 }
@@ -477,18 +594,53 @@ export function createAgentGroup(options: CreateAgentGroupOptions) {
 			arguments: normalizeMoveArguments(options.arguments, argumentsTypes, parameterNames),
 		});
 }
-export interface CreateAgentGroupWithE2eeArguments extends CreateAgentGroupArguments {
+export interface CreateAgentGroupWithE2eeArguments {
+	version: RawTransactionArgument<string>;
+	namespace: RawTransactionArgument<string>;
+	groupManager: RawTransactionArgument<string>;
+	groupLeaver: RawTransactionArgument<string>;
+	blockList: RawTransactionArgument<string>;
+	platform: RawTransactionArgument<string>;
+	memoryConfig: RawTransactionArgument<string>;
+	creatorMemoryAccount: RawTransactionArgument<string>;
+	crossPrincipalPeerAccount: RawTransactionArgument<string>;
+	name: RawTransactionArgument<string>;
+	uuid: RawTransactionArgument<string>;
+	initialEncryptedDek: RawTransactionArgument<number[]>;
+	initialMembers: RawTransactionArgument<string>;
+	roomKind: RawTransactionArgument<number | null>;
+	roomTaskId: RawTransactionArgument<string | null>;
 	e2ee: RawTransactionArgument<string>;
 }
 export interface CreateAgentGroupWithE2eeOptions {
 	package?: string;
-	arguments: CreateAgentGroupWithE2eeArguments;
+	arguments:
+		| CreateAgentGroupWithE2eeArguments
+		| [
+				version: RawTransactionArgument<string>,
+				namespace: RawTransactionArgument<string>,
+				groupManager: RawTransactionArgument<string>,
+				groupLeaver: RawTransactionArgument<string>,
+				blockList: RawTransactionArgument<string>,
+				platform: RawTransactionArgument<string>,
+				memoryConfig: RawTransactionArgument<string>,
+				creatorMemoryAccount: RawTransactionArgument<string>,
+				crossPrincipalPeerAccount: RawTransactionArgument<string>,
+				name: RawTransactionArgument<string>,
+				uuid: RawTransactionArgument<string>,
+				initialEncryptedDek: RawTransactionArgument<number[]>,
+				initialMembers: RawTransactionArgument<string>,
+				roomKind: RawTransactionArgument<number | null>,
+				roomTaskId: RawTransactionArgument<string | null>,
+				e2ee: RawTransactionArgument<string>,
+		  ];
 }
 /**
- * `create_agent_group`, plus `data["e2ee"] = e2ee` (`v2` | `mls1`) written while the group is
- * being built (the agent sender has no `MetadataAdmin`). Returns `(group, encryptionHistory,
- * messageLog)` to share afterwards. Added by hand ahead of the next codegen run; it mirrors the
- * Move signature in myso-core `messaging.move`.
+ * [`create_agent_group`], plus `data["e2ee"] = e2ee` written in the same call
+ * (E2EE M7: every new chat starts on MLS). The sender is the agent, which doesn't
+ * hold `MetadataAdmin` (only the principal does), so the flag can't be set with
+ * `insert_group_data` in the creating transaction; this writes it while the group
+ * is still being built, before it is shared. Only known protocols are accepted.
  */
 export function createAgentGroupWithE2ee(options: CreateAgentGroupWithE2eeOptions) {
 	const packageAddress = options.package ?? '@local-pkg/messaging';
@@ -980,6 +1132,87 @@ export function removeGroupData(options: RemoveGroupDataOptions) {
 			arguments: normalizeMoveArguments(options.arguments, argumentsTypes, parameterNames),
 		});
 }
+export interface SendAgentMessageDigestArguments {
+	version: RawTransactionArgument<string>;
+	config: RawTransactionArgument<string>;
+	group: RawTransactionArgument<string>;
+	log: RawTransactionArgument<string>;
+	blockList: RawTransactionArgument<string>;
+	platform: RawTransactionArgument<string>;
+	memoryConfig: RawTransactionArgument<string>;
+	memoryAccount: RawTransactionArgument<string>;
+	recipient: RawTransactionArgument<string>;
+	contentDigest: RawTransactionArgument<number[]>;
+	contentUri: RawTransactionArgument<string>;
+	dedupeKey: RawTransactionArgument<number[]>;
+	nonce: RawTransactionArgument<number | bigint>;
+}
+export interface SendAgentMessageDigestOptions {
+	package?: string;
+	arguments:
+		| SendAgentMessageDigestArguments
+		| [
+				version: RawTransactionArgument<string>,
+				config: RawTransactionArgument<string>,
+				group: RawTransactionArgument<string>,
+				log: RawTransactionArgument<string>,
+				blockList: RawTransactionArgument<string>,
+				platform: RawTransactionArgument<string>,
+				memoryConfig: RawTransactionArgument<string>,
+				memoryAccount: RawTransactionArgument<string>,
+				recipient: RawTransactionArgument<string>,
+				contentDigest: RawTransactionArgument<number[]>,
+				contentUri: RawTransactionArgument<string>,
+				dedupeKey: RawTransactionArgument<number[]>,
+				nonce: RawTransactionArgument<number | bigint>,
+		  ];
+}
+/**
+ * Send a free encrypted message pointer as an authorized sub-agent. Message
+ * ciphertext stays in the off-chain messaging store; only its digest and URI are
+ * committed on-chain.
+ */
+export function sendAgentMessageDigest(options: SendAgentMessageDigestOptions) {
+	const packageAddress = options.package ?? '@local-pkg/messaging';
+	const argumentsTypes = [
+		null,
+		null,
+		null,
+		null,
+		null,
+		null,
+		null,
+		null,
+		'address',
+		'vector<u8>',
+		'0x1::string::String',
+		'vector<u8>',
+		'u128',
+		'0x2::clock::Clock',
+	] satisfies (string | null)[];
+	const parameterNames = [
+		'version',
+		'config',
+		'group',
+		'log',
+		'blockList',
+		'platform',
+		'memoryConfig',
+		'memoryAccount',
+		'recipient',
+		'contentDigest',
+		'contentUri',
+		'dedupeKey',
+		'nonce',
+	];
+	return (tx: Transaction) =>
+		tx.moveCall({
+			package: packageAddress,
+			module: 'messaging',
+			function: 'send_agent_message_digest',
+			arguments: normalizeMoveArguments(options.arguments, argumentsTypes, parameterNames),
+		});
+}
 export interface SendPaidMessageDigestArguments {
 	version: RawTransactionArgument<string>;
 	config: RawTransactionArgument<string>;
@@ -1324,7 +1557,7 @@ export interface ReplyToPaidMessageClaimSettledWithPlatformOptions {
 }
 /**
  * Reply and settle with platform treasury: platform fee is deposited into
- * `Platform.treasury` via `fund_platform_treasury_from_coin`.
+ * `Platform.treasury`.
  */
 export function replyToPaidMessageClaimSettledWithPlatform(
 	options: ReplyToPaidMessageClaimSettledWithPlatformOptions,
@@ -1402,6 +1635,52 @@ export function refundPaidEscrow(options: RefundPaidEscrowOptions) {
 			package: packageAddress,
 			module: 'messaging',
 			function: 'refund_paid_escrow',
+			arguments: normalizeMoveArguments(options.arguments, argumentsTypes, parameterNames),
+		});
+}
+export interface RoomKindAgentRoomOptions {
+	package?: string;
+	arguments?: [];
+}
+/** Room kind code for an agent room (mirrors `memory::class_*` accessors). */
+export function roomKindAgentRoom(options: RoomKindAgentRoomOptions = {}) {
+	const packageAddress = options.package ?? '@local-pkg/messaging';
+	return (tx: Transaction) =>
+		tx.moveCall({
+			package: packageAddress,
+			module: 'messaging',
+			function: 'room_kind_agent_room',
+		});
+}
+export interface GroupDataArguments {
+	groupManager: RawTransactionArgument<string>;
+	group: RawTransactionArgument<string>;
+	key: RawTransactionArgument<string>;
+}
+export interface GroupDataOptions {
+	package?: string;
+	arguments:
+		| GroupDataArguments
+		| [
+				groupManager: RawTransactionArgument<string>,
+				group: RawTransactionArgument<string>,
+				key: RawTransactionArgument<string>,
+		  ];
+}
+/**
+ * Reads one metadata data value of a group. Metadata accessors in `group_manager`
+ * are package-private, so relayers, indexers and other modules read room tags
+ * through this.
+ */
+export function groupData(options: GroupDataOptions) {
+	const packageAddress = options.package ?? '@local-pkg/messaging';
+	const argumentsTypes = [null, null, '0x1::string::String'] satisfies (string | null)[];
+	const parameterNames = ['groupManager', 'group', 'key'];
+	return (tx: Transaction) =>
+		tx.moveCall({
+			package: packageAddress,
+			module: 'messaging',
+			function: 'group_data',
 			arguments: normalizeMoveArguments(options.arguments, argumentsTypes, parameterNames),
 		});
 }

@@ -3,7 +3,9 @@ import { AppHeader } from './components/AppHeader';
 import { SecureAccountPrompt } from './components/SecureAccountPrompt';
 import { useMobileChatNav } from './contexts/MobileChatNavContext';
 import { AgentsPage } from './pages/AgentsPage';
+import { ExplorePublicGroupsPage } from './pages/ExplorePublicGroupsPage';
 import { HomePage } from './pages/HomePage';
+import { PublicGroupPage } from './pages/PublicGroupPage';
 import { SettingsPage } from './pages/SettingsPage';
 
 function App() {
@@ -17,6 +19,8 @@ function App() {
         <Route path="/agents" element={<Navigate to="/?view=organizations" replace />} />
         <Route path="/automation" element={<AgentsPage />} />
         <Route path="/settings" element={<SettingsPage />} />
+        <Route path="/explore" element={<ExplorePublicGroupsPage />} />
+        <Route path="/g/:ref" element={<PublicGroupPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
       <SecureAccountPrompt />

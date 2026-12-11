@@ -1,8 +1,9 @@
 import { decodeMySoPrivateKey } from '@socialproof/myso/cryptography';
+import type { Keypair } from '@socialproof/myso/cryptography';
 import {
-  Ed25519Keypair,
-  Ed25519PublicKey,
-} from '@socialproof/myso/keypairs/ed25519';
+  MLDSA65Keypair,
+  MLDSA65PublicKey,
+} from '@socialproof/myso/keypairs/mldsa65';
 import { fromHex, normalizeMySoAddress } from '@socialproof/myso/utils';
 
 const DERIVATION_DOMAIN = 'mysocial-agent-v1';
@@ -18,8 +19,8 @@ export interface AgentKeyPath {
 }
 
 export interface DerivedAgentKey {
-  keypair: Ed25519Keypair;
-  /** 32-byte Ed25519 seed; this is the `key` the memory server client signs with. */
+  keypair: MLDSA65Keypair;
+  /** 32-byte ML-DSA-65 seed; this is the `key` the memory server client signs with. */
   seed: Uint8Array;
   publicKey: Uint8Array;
   /** On-chain `derived_address` for `memory::register_sub_agent*`. */
@@ -27,7 +28,7 @@ export interface DerivedAgentKey {
   path: AgentKeyPath;
 }
 
-function humanSecretKeyBytes(humanKeypair: Ed25519Keypair): Uint8Array {
+function humanSecretKeyBytes(humanKeypair: Keypair): Uint8Array {
   return decodeMySoPrivateKey(humanKeypair.getSecretKey()).secretKey;
 }
 
@@ -67,7 +68,7 @@ function concatBytes(parts: Uint8Array[]): Uint8Array {
  * so no agent key is ever derivable. See `docs/agent-custody-tiers-plan.md`.
  */
 export async function deriveAgentKeypair(
-  humanKeypair: Ed25519Keypair,
+  humanKeypair: Keypair,
   path: AgentKeyPath,
 ): Promise<DerivedAgentKey> {
   const material = concatBytes([
@@ -78,7 +79,7 @@ export async function deriveAgentKeypair(
   ]);
   const digest = await crypto.subtle.digest('SHA-256', material);
   const seed = new Uint8Array(digest);
-  const keypair = Ed25519Keypair.fromSecretKey(seed);
+  const keypair = MLDSA65Keypair.fromSecretKey(seed);
   const publicKey = keypair.getPublicKey().toRawBytes();
   return {
     keypair,
@@ -89,12 +90,12 @@ export async function deriveAgentKeypair(
   };
 }
 
-/** MySo address of an Ed25519 public key (`blake2b256(0x00 || pk)`), used as `derived_address`. */
+/** MySo address of an ML-DSA-65 public key (`blake2b256(0x07 || pk)`), used as `derived_address`. */
 export function agentDerivedAddress(publicKey: Uint8Array): string {
-  if (publicKey.length !== 32) {
-    throw new Error(`Invalid Ed25519 public key length: ${publicKey.length}`);
+  if (publicKey.length !== 1952) {
+    throw new Error(`Invalid ML-DSA-65 public key length: ${publicKey.length}`);
   }
-  return new Ed25519PublicKey(publicKey).toMySoAddress();
+  return new MLDSA65PublicKey(publicKey).toMySoAddress();
 }
 
 /**
@@ -103,7 +104,7 @@ export function agentDerivedAddress(publicKey: Uint8Array): string {
  * address but not the slot, so this is how a returning session recovers each agent key.
  */
 export async function findAgentKeypair(
-  humanKeypair: Ed25519Keypair,
+  humanKeypair: Keypair,
   derivedAddress: string,
   organizationId: string | null,
   maxIndex: number,

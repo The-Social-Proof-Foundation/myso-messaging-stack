@@ -13,7 +13,7 @@ use tracing::info;
 use crate::archive::ArchiveSyncService;
 use crate::auth::{
     auth_middleware, create_membership_store_async, internal_sync_middleware,
-    wallet_auth_middleware, AuthState, InternalSyncState,
+    signed_request_middleware, wallet_auth_middleware, AuthState, InternalSyncState,
 };
 use crate::config::Config;
 use crate::handlers::agent_groups;
@@ -26,6 +26,7 @@ use crate::handlers::messages::payments::respond_to_payment_request;
 use crate::handlers::messages::{create_message, delete_message, get_messages, update_message};
 use crate::handlers::notification_push;
 use crate::handlers::presence::{get_user_presence, post_presence};
+use crate::handlers::public_groups;
 use crate::handlers::push_devices::{delete_push_token, post_push_token};
 use crate::handlers::reports::post_report;
 use crate::handlers::unread_counts::post_unread_counts;
@@ -41,9 +42,11 @@ use crate::services::{
     BlockCheckService, MembershipSyncService, MessageGateService, PgListenerService, PushService,
     RealtimeHub,
 };
+use crate::services::public_groups::PublicGroupRegistry;
 use crate::state::AppState;
 use crate::storage::{
-    create_agent_group_store_async, create_storage_async, create_workflow_store_async,
+    create_agent_group_store_async, create_public_group_store_async, create_storage_async,
+    create_workflow_store_async,
 };
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -74,6 +77,16 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         config.workflow_enabled,
     )
     .await;
+    let public_groups = Arc::new(PublicGroupRegistry::new(
+        create_public_group_store_async(
+            config.membership_store_type.clone(),
+            database_url.as_deref(),
+        )
+        .await,
+    ));
+    if let Err(e) = public_groups.load().await {
+        tracing::error!("public groups: load failed: {e}");
+    }
     let block_check = BlockCheckService::from_config(&config);
     let message_gate = MessageGateService::from_config(&config);
     let messaging_config = match bootstrap_messaging_config_cache(&config).await {
@@ -124,6 +137,37 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         archive_read,
         begin_chat_notify.clone(),
     );
+
+    app_state.public_groups = public_groups.clone();
+    app_state.account_age = crate::services::account_age::AccountAgeService::from_config(&config);
+    if let Some(redis_url) = config.redis_url.as_deref() {
+        match crate::services::public_limits::RedisLimitStore::connect(redis_url).await {
+            Ok(store) => {
+                app_state.public_limits = Arc::new(
+                    crate::services::public_limits::PublicLimits::with_store(Arc::new(store)),
+                );
+                info!("public groups: rate limits shared through Redis");
+            }
+            Err(e) => tracing::error!("public groups: Redis limits unavailable ({e}); per-instance"),
+        }
+        match crate::services::public_push::RedisPushLoadStore::connect(redis_url).await {
+            Ok(store) => {
+                app_state.public_push = Arc::new(
+                    crate::services::public_push::PublicPush::with_store(Arc::new(store)),
+                );
+                info!("public groups: push load shared through Redis");
+            }
+            Err(e) => tracing::error!("public groups: Redis push load unavailable ({e}); per-instance"),
+        }
+        match crate::services::public_online::PublicOnline::redis(redis_url).await {
+            Ok(online) => {
+                let online = Arc::new(online);
+                app_state.public_online = online.clone();
+                tokio::spawn(online.run(realtime_hub.clone(), public_groups.clone()));
+            }
+            Err(e) => tracing::error!("public groups: Redis online count unavailable ({e})"),
+        }
+    }
 
     // Encrypted chat attachments live in the same R2 bucket as the archive (own prefix).
     match (
@@ -177,6 +221,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 storage.clone(),
                 realtime_hub.clone(),
                 membership_store.clone(),
+                public_groups.clone(),
             );
             tokio::spawn(async move {
                 listener.run().await;
@@ -197,6 +242,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         realtime_hub,
         sync_push_service,
         begin_chat_notify,
+        public_groups,
     );
     tokio::spawn(async move {
         sync_service.run().await;
@@ -212,6 +258,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             social_package_id: config.social_package_id.clone(),
         },
     );
+    if config.public_groups_enabled && app_state.push_service.is_enabled() {
+        tokio::spawn(crate::handlers::public_groups::run_public_digests(app_state.clone()));
+    }
+
     let confirmation_state = app_state.clone();
     tokio::spawn(async move {
         crate::services::transfer_confirmation::run_confirmation_sweep(confirmation_state, 30)
@@ -357,6 +407,7 @@ pub fn build_router(app_state: AppState, auth_state: AuthState, config: &Config)
         .route("/mls/backup/:key_id", delete(crate::handlers::mls::delete_backup))
         .route("/mls/devices/:device_id", delete(crate::handlers::mls::delete_device))
         .route("/reports", post(post_report))
+        .route("/users/public-groups", get(public_groups::list_joined_public_groups))
         .route(
             "/agent-conversations",
             get(agent_groups::list_agent_conversations),
@@ -397,9 +448,85 @@ pub fn build_router(app_state: AppState, auth_state: AuthState, config: &Config)
         ))
         .with_state(app_state.clone());
 
-    let authenticated_routes = group_authenticated_routes
+    let mut authenticated_routes = group_authenticated_routes
         .merge(wallet_authenticated_routes)
         .nest("/v1", realtime_routes);
+
+    if config.public_groups_enabled {
+        let public_reads = Router::new()
+            .route("/v1/public-groups", get(public_groups::list_public_groups))
+            .route(
+                "/v1/public-groups/by-handle/:handle",
+                get(public_groups::get_public_group_by_handle),
+            )
+            .route("/v1/public-groups/:group_id", get(public_groups::get_public_group))
+            .route(
+                "/v1/public-groups/:group_id/messages",
+                get(public_groups::get_public_messages),
+            )
+            .route(
+                "/v1/public-groups/:group_id/members",
+                get(public_groups::get_public_members),
+            )
+            .route(
+                "/v1/public-groups/:group_id/members/:address",
+                get(public_groups::get_public_membership),
+            )
+            .route(
+                "/v1/public-groups/:group_id/addressed/:address",
+                get(public_groups::get_public_addressed_count),
+            )
+            .route(
+                "/v1/public-groups/:group_id/online-count",
+                get(public_groups::get_public_online_count),
+            )
+            .route("/v1/public-groups/:group_id/ws", get(public_groups::public_ws))
+            .route(
+                "/v1/public-messages/:message_id/signature",
+                get(public_groups::get_public_signature),
+            )
+            .route(
+                "/v1/public-attachments/:attachment_id",
+                get(public_groups::download_public_attachment),
+            )
+            .with_state(app_state.clone());
+        let public_writes = Router::new()
+            .route("/v1/public-messages", post(public_groups::create_public_message))
+            .route(
+                "/v1/public-messages/delete",
+                post(public_groups::delete_public_message),
+            )
+            .route("/v1/public-messages/report", post(public_groups::report_public))
+            .route(
+                "/v1/public-attachments",
+                post(public_groups::upload_public_attachment).layer(
+                    axum::extract::DefaultBodyLimit::max(attachments::max_attachment_request_bytes()),
+                ),
+            )
+            .layer(middleware::from_fn_with_state(
+                auth_state.clone(),
+                signed_request_middleware,
+            ))
+            .with_state(app_state.clone());
+        // Report review queue for the operator (service secret).
+        let public_review = Router::new()
+            .route("/internal/public-reports", get(public_groups::list_public_reports))
+            .route(
+                "/internal/public-reports/resolve",
+                post(public_groups::resolve_public_reports),
+            )
+            .layer(middleware::from_fn_with_state(
+                InternalSyncState {
+                    config: config.clone(),
+                },
+                internal_sync_middleware,
+            ))
+            .with_state(app_state.clone());
+        authenticated_routes = authenticated_routes
+            .merge(public_reads)
+            .merge(public_writes)
+            .merge(public_review);
+    }
 
     let public_routes = Router::new()
         .route("/health_check", get(health_check))

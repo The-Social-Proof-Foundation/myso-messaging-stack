@@ -93,6 +93,9 @@ impl SyncTestHarness {
             self.hub.clone(),
             self.push_service.clone(),
             begin_chat,
+            Arc::new(messaging_relayer::services::public_groups::PublicGroupRegistry::new(
+                Arc::new(messaging_relayer::storage::InMemoryPublicGroupStore::new()),
+            )),
         )
     }
 

@@ -1,4 +1,4 @@
-import { ArrowRight, Plus } from 'lucide-react';
+import { ArrowRight, Compass, Plus } from 'lucide-react';
 import { Link, useLocation } from 'react-router-dom';
 import { useCreateMessage } from '../contexts/CreateMessageContext';
 import { useMySocialAuth } from '../contexts/MySocialAuthContext';
@@ -53,6 +53,13 @@ export function AppHeader() {
       </div>
 
       <div className="flex items-center gap-3 px-6 py-3">
+        <Link
+          to="/explore"
+          className="hidden items-center gap-1.5 text-sm text-secondary-600 transition-colors hover:text-secondary-900 sm:flex dark:text-secondary-300 dark:hover:text-secondary-100"
+        >
+          <Compass className="h-4 w-4" aria-hidden />
+          Explore
+        </Link>
         {session ? <HeaderBalances /> : null}
         {canCreateMessage ? (
           <CalloutButton

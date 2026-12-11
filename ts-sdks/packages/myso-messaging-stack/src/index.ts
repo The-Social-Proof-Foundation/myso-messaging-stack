@@ -158,6 +158,7 @@ export type {
 } from './bcs.js';
 
 export * from './anchors.js';
+export * from './public-groups.js';
 export * from './room-evidence.js';
 
 export * from './room-history.js';

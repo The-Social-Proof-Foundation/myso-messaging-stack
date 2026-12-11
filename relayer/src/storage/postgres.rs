@@ -1021,6 +1021,21 @@ impl StorageAdapter for PostgresStorage {
         Ok(next)
     }
 
+    async fn list_wallets_with_notification_mode(
+        &self,
+        group_id: &str,
+        mode: &str,
+    ) -> StorageResult<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT wallet FROM conversation_preferences WHERE group_id = $1 AND notification_mode = $2",
+        )
+        .bind(group_id)
+        .bind(mode)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StorageError::OperationFailed(e.to_string()))
+    }
+
     async fn list_notification_modes(
         &self,
         group_id: &str,

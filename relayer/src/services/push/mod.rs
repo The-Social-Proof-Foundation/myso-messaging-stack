@@ -24,6 +24,17 @@ pub use fcm::FcmClient;
 pub use web_push::WebPushClient;
 pub use retry_queue::PushRetryJob;
 
+/// The message a push is about.
+#[derive(Clone, Copy)]
+pub struct PushMessage<'a> {
+    pub group_id: &'a str,
+    pub message_id: uuid::Uuid,
+    pub sender: &'a str,
+    pub attribution: &'a crate::models::MessageAttribution,
+    pub message_kind: &'a str,
+    pub message_wire: Option<&'a serde_json::Value>,
+}
+
 #[derive(Clone)]
 pub struct PushService {
     enabled: bool,
@@ -123,14 +134,10 @@ impl PushService {
         only_recipient: Option<&str>,
         message_wire: Option<&serde_json::Value>,
     ) {
-        if !self.is_enabled() {
+        if !self.is_enabled() || self.apns.is_none() {
             return;
         }
-        let Some(apns) = self.apns.as_ref() else {
-            return;
-        };
 
-        let started = Instant::now();
         let members = membership_store.list_member_addresses(group_id);
         let member_count = members.len();
 
@@ -146,6 +153,52 @@ impl PushService {
             .filter(|member| member != sender)
             .filter(|member| only_recipient.map_or(true, |only| only.eq_ignore_ascii_case(member)))
             .collect();
+
+        let message = PushMessage {
+            group_id,
+            message_id,
+            sender,
+            attribution,
+            message_kind,
+            message_wire,
+        };
+        self.push_to_recipients(
+            storage,
+            notification_push,
+            push_visible_alerts,
+            &message,
+            recipients,
+            member_count,
+        )
+        .await;
+    }
+
+    /// Pushes `recipients` that aren't recently active and haven't set the group to `none`.
+    /// Public groups pick their own recipients (mentions, replies, announcements).
+    pub async fn push_to_recipients(
+        &self,
+        storage: &Arc<dyn StorageAdapter>,
+        notification_push: &NotificationPushStore,
+        push_visible_alerts: bool,
+        message: &PushMessage<'_>,
+        recipients: Vec<String>,
+        member_count: usize,
+    ) {
+        let PushMessage {
+            group_id,
+            message_id,
+            sender,
+            attribution,
+            message_kind,
+            message_wire,
+        } = *message;
+        if !self.is_enabled() {
+            return;
+        }
+        let Some(apns) = self.apns.as_ref() else {
+            return;
+        };
+        let started = Instant::now();
 
         let presence = match storage
             .get_presence_last_seen_for_wallets(&recipients)

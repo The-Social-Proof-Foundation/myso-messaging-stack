@@ -14,13 +14,18 @@ use crate::services::block_check::BlockCheckService;
 use crate::services::message_gate::MessageGateService;
 use crate::services::messaging_config::{fallback_messaging_config_cache, MessagingConfigCache};
 use crate::services::presence_sync::PresenceRegistry;
+use crate::services::account_age::AccountAgeService;
+use crate::services::public_groups::PublicGroupRegistry;
+use crate::services::public_limits::PublicLimits;
+use crate::services::public_online::PublicOnline;
+use crate::services::public_push::PublicPush;
 use crate::services::mls_store::MlsStore;
 use crate::services::notification_push_store::NotificationPushStore;
 use crate::services::push::PushService;
 use crate::services::realtime::RealtimeHub;
 use crate::services::share_webhook::ShareWebhookNotifier;
 use crate::services::AttributionVerifyService;
-use crate::storage::{AgentGroupStore, StorageAdapter, WorkflowStore};
+use crate::storage::{AgentGroupStore, InMemoryPublicGroupStore, StorageAdapter, WorkflowStore};
 
 /// Per `(wallet, group)` throttle for `typing.start` broadcasts so keystroke
 /// storms stay cheap. `typing.stop` is never throttled.
@@ -95,6 +100,14 @@ pub struct AppState {
     pub share_webhook: ShareWebhookNotifier,
     /// Encrypted chat attachment blobs (R2). None when R2 is not configured.
     pub attachment_store: Option<Arc<dyn crate::archive::ObjectStore>>,
+    /// Public groups mirrored from chain, with their message store.
+    pub public_groups: Arc<PublicGroupRegistry>,
+    pub public_limits: Arc<PublicLimits>,
+    pub public_online: Arc<PublicOnline>,
+    /// Switches busy public groups between a push per message and bundled pushes.
+    pub public_push: Arc<PublicPush>,
+    /// Profile age for public-group new-account rules (no-op unless configured).
+    pub account_age: AccountAgeService,
 }
 
 impl AppState {
@@ -190,6 +203,13 @@ impl AppState {
             begin_chat_notify,
             share_webhook: ShareWebhookNotifier::from_env(),
             attachment_store: None,
+            public_groups: Arc::new(PublicGroupRegistry::new(Arc::new(
+                InMemoryPublicGroupStore::new(),
+            ))),
+            public_limits: Arc::new(PublicLimits::new()),
+            account_age: AccountAgeService::new(None),
+            public_online: Arc::new(PublicOnline::local()),
+            public_push: Arc::new(PublicPush::default()),
         }
     }
 

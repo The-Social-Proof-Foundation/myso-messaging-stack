@@ -12,6 +12,7 @@ pub mod message;
 pub mod message_attribution;
 pub mod paid_escrow;
 pub mod payment_metadata;
+pub mod public_group;
 pub mod push_device;
 pub mod system_message;
 pub mod user_read_state;
@@ -30,6 +31,10 @@ pub use membership::GroupMembership;
 pub use message::{Message, SyncStatus};
 pub use message_attribution::MessageAttribution;
 pub use paid_escrow::PaidEscrowRecord;
+pub use public_group::{
+    PublicAttachment, PublicAttachmentRef, PublicGroup, PublicMessage, PublicMessageSignature,
+    PublicReport,
+};
 pub use push_device::PushTokenRecord;
 pub use system_message::{MessageKind, SystemMessageWire, SystemMetadataV1, SystemType};
 pub use user_read_state::EncryptedBlobRecord;

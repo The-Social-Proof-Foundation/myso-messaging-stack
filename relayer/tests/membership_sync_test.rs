@@ -23,7 +23,10 @@ use messaging_relayer::config::Config;
 use messaging_relayer::services::realtime::{DiscoveryReason, UserFeedEvent};
 use messaging_relayer::services::push::PushService;
 use messaging_relayer::services::{MembershipSyncService, MessageGateService, RealtimeHub};
-use messaging_relayer::storage::{InMemoryStorage, NoOpAgentGroupStore};
+use messaging_relayer::services::public_groups::PublicGroupRegistry;
+use messaging_relayer::storage::{
+    InMemoryPublicGroupStore, InMemoryStorage, NoOpAgentGroupStore, StorageAdapter,
+};
 
 /// Builds a sync service with in-memory stores and a disabled message gate.
 fn new_sync_service(
@@ -39,7 +42,24 @@ fn new_sync_service_with_hub(
     store: Arc<dyn MembershipStore>,
     hub: Arc<RealtimeHub>,
 ) -> MembershipSyncService {
-    let storage = Arc::new(InMemoryStorage::new());
+    new_sync_service_with_parts(
+        config,
+        store,
+        hub,
+        Arc::new(InMemoryStorage::new()),
+        Arc::new(PublicGroupRegistry::new(Arc::new(InMemoryPublicGroupStore::new()))),
+    )
+}
+
+/// Variant with injected message storage and public-group registry, for asserting what the
+/// sync wrote.
+fn new_sync_service_with_parts(
+    config: &Config,
+    store: Arc<dyn MembershipStore>,
+    hub: Arc<RealtimeHub>,
+    storage: Arc<InMemoryStorage>,
+    public_groups: Arc<PublicGroupRegistry>,
+) -> MembershipSyncService {
     let push = PushService::from_config(config);
     let begin_chat = messaging_relayer::services::BeginChatNotify::new(
         std::time::Duration::from_secs(config.begin_chat_notify_debounce_secs),
@@ -60,6 +80,7 @@ fn new_sync_service_with_hub(
         hub,
         push,
         begin_chat,
+        public_groups,
     )
 }
 
@@ -999,4 +1020,108 @@ async fn test_member_removed_publishes_group_hidden() {
 
     // Publish-after-persist: membership is already gone when the event lands.
     assert!(!store.is_member(&to_hex_address(&group_id), &to_hex_address(&member)));
+}
+
+/// `messaging::public_group` event in the same package as the groups events (test config).
+fn make_public_group_event(name: &str, bcs_bytes: Vec<u8>) -> Event {
+    let mut event = Event::default();
+    event.event_type = Some(format!("{PACKAGE_ID}::public_group::{name}"));
+    event.contents = Some(make_bcs(bcs_bytes));
+    event
+}
+
+#[tokio::test]
+async fn public_group_joins_skip_system_messages_and_track_counts() {
+    #[derive(serde::Serialize)]
+    struct Created {
+        group_id: ObjectIdBcs,
+        creator: [u8; 32],
+        name: String,
+        uuid: String,
+    }
+    #[derive(serde::Serialize)]
+    struct Joined {
+        group_id: ObjectIdBcs,
+        member: [u8; 32],
+        member_count: u64,
+    }
+    let group = [0x51u8; 32];
+    let creator = [0x01u8; 32];
+    let joiner = [0x02u8; 32];
+    let perms = || {
+        vec![
+            format!("{PACKAGE_ID}::messaging::MessagingSender"),
+            format!("{PACKAGE_ID}::messaging::MessagingReader"),
+        ]
+    };
+
+    let checkpoints = vec![
+        // Create: the creator's membership events come before PublicGroupCreated.
+        make_checkpoint_response(
+            1,
+            vec![
+                make_member_added_event(PACKAGE_ID, &group, &creator),
+                make_permissions_granted_event(PACKAGE_ID, &group, &creator, perms()),
+                make_public_group_event(
+                    "PublicGroupCreated",
+                    bcs::to_bytes(&Created {
+                        group_id: ObjectIdBcs { bytes: group },
+                        creator,
+                        name: "Open room".into(),
+                        uuid: "u".into(),
+                    })
+                    .unwrap(),
+                ),
+            ],
+        ),
+        make_checkpoint_response(
+            2,
+            vec![
+                make_member_added_event(PACKAGE_ID, &group, &joiner),
+                make_permissions_granted_event(PACKAGE_ID, &group, &joiner, perms()),
+                make_public_group_event(
+                    "PublicGroupJoined",
+                    bcs::to_bytes(&Joined {
+                        group_id: ObjectIdBcs { bytes: group },
+                        member: joiner,
+                        member_count: 2,
+                    })
+                    .unwrap(),
+                ),
+            ],
+        ),
+        make_checkpoint_response(3, vec![make_member_removed_event(PACKAGE_ID, &group, &joiner)]),
+    ];
+
+    let addr = start_mock_server(checkpoints).await;
+    let mut config = test_config(&format!("http://{addr}"), PACKAGE_ID);
+    config.messaging_package_id = PACKAGE_ID.to_string();
+    let store: Arc<dyn MembershipStore> = Arc::new(InMemoryMembershipStore::new());
+    let storage = Arc::new(InMemoryStorage::new());
+    let registry = Arc::new(PublicGroupRegistry::new(Arc::new(InMemoryPublicGroupStore::new())));
+    let hub = Arc::new(RealtimeHub::new());
+    let mut feed = hub.subscribe_user_feed();
+    let mut service =
+        new_sync_service_with_parts(&config, store.clone(), hub, storage.clone(), registry.clone());
+    service.run_subscription().await.unwrap();
+
+    let group_hex = to_hex_address(&group);
+    let joiner_hex = to_hex_address(&joiner);
+    let public = registry.get(&group_hex).expect("public group indexed");
+    assert_eq!(public.member_count, 2);
+    assert!(public.is_staff(&to_hex_address(&creator)));
+    assert!(!store.is_member(&group_hex, &joiner_hex), "leave still updates membership");
+
+    let timeline = storage.get_messages_by_group(&group_hex, None, None, 100).await.unwrap();
+    assert!(timeline.is_empty(), "no join/leave system messages: {timeline:?}");
+
+    let mut joined_reason = None;
+    while let Ok(event) = feed.try_recv() {
+        if let UserFeedEvent::GroupDiscovered { wallet, reason, .. } = event {
+            if wallet == joiner_hex {
+                joined_reason = Some(reason);
+            }
+        }
+    }
+    assert_eq!(joined_reason, Some(DiscoveryReason::Joined));
 }

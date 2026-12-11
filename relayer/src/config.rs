@@ -103,6 +103,9 @@ pub struct Config {
     pub social_server_url: Option<String>,
     /// Enable DM block checks (default: true when SOCIAL_SERVER_URL is set).
     pub block_check_enabled: bool,
+    /// `ACCOUNT_AGE_RULES_ENABLED`: public-group new-account rules, using profile age from the
+    /// social server (default: true when SOCIAL_SERVER_URL is set).
+    pub account_age_rules_enabled: bool,
     /// Block cache TTL in seconds (default: 300).
     pub block_cache_ttl_secs: u64,
     /// Block cache max entries (default: 100000).
@@ -144,6 +147,14 @@ pub struct Config {
 
     /// Enable WebSocket realtime + Postgres LISTEN worker (default: true).
     pub realtime_enabled: bool,
+    /// `REDIS_URL`: shares public-group rate limits and online counts across instances.
+    /// Unset = per-instance.
+    pub redis_url: Option<String>,
+    /// `PUBLIC_GROUPS_ENABLED`: serve public-group routes (default: false).
+    pub public_groups_enabled: bool,
+    /// `PUBLIC_GROUP_BUFFER_SIZE`: broadcast buffer per public group (default: 4096). Readers
+    /// that fall further behind are disconnected and catch up from history.
+    pub public_group_buffer_size: usize,
     /// Per-group broadcast channel buffer size (default: 256).
     pub realtime_group_buffer_size: usize,
     /// Global user-feed broadcast channel buffer size (default: 512).
@@ -278,6 +289,10 @@ impl Config {
             .ok()
             .map(|v| v == "true" || v == "1")
             .unwrap_or(social_server_url.is_some());
+        let account_age_rules_enabled = env::var("ACCOUNT_AGE_RULES_ENABLED")
+            .ok()
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(social_server_url.is_some());
         let block_cache_ttl_secs = env::var("BLOCK_CACHE_TTL_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -346,6 +361,15 @@ impl Config {
             .ok()
             .map(|v| v == "true" || v == "1")
             .unwrap_or(true);
+        let redis_url = env::var("REDIS_URL").ok().filter(|v| !v.trim().is_empty());
+        let public_groups_enabled = env::var("PUBLIC_GROUPS_ENABLED")
+            .ok()
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+        let public_group_buffer_size = env::var("PUBLIC_GROUP_BUFFER_SIZE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4096);
         let realtime_group_buffer_size = env::var("REALTIME_GROUP_BUFFER_SIZE")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -411,6 +435,7 @@ impl Config {
             r2_region,
             social_server_url,
             block_check_enabled,
+            account_age_rules_enabled,
             block_cache_ttl_secs,
             block_cache_max_entries,
             paid_gate_enabled,
@@ -430,6 +455,9 @@ impl Config {
             apns_environment,
             push_visible_alerts,
             realtime_enabled,
+            redis_url,
+            public_groups_enabled,
+            public_group_buffer_size,
             realtime_group_buffer_size,
             realtime_user_feed_buffer_size,
             ws_ping_interval_secs,
@@ -502,6 +530,7 @@ impl Default for Config {
             r2_region: "auto".to_string(),
             social_server_url: None,
             block_check_enabled: false,
+            account_age_rules_enabled: false,
             block_cache_ttl_secs: 300,
             block_cache_max_entries: 100_000,
             paid_gate_enabled: false,
@@ -521,6 +550,9 @@ impl Default for Config {
             apns_environment: "sandbox".to_string(),
             push_visible_alerts: false,
             realtime_enabled: true,
+            redis_url: None,
+            public_groups_enabled: false,
+            public_group_buffer_size: 4096,
             realtime_group_buffer_size: 256,
             realtime_user_feed_buffer_size: 512,
             ws_ping_interval_secs: 30,

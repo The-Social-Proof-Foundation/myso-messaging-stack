@@ -80,7 +80,13 @@ pub async fn list_member_conversations(
     if cursor.is_some() && query.offset.unwrap_or(0) != 0 {
         return Err(ApiError::BadRequest("Use either after_group_id or offset, not both".into()));
     }
-    let mut group_ids = state.membership_store.groups_for_member(&auth.sender_address);
+    // Encrypted conversations only: joined public groups come from `/v1/users/public-groups`.
+    let mut group_ids: Vec<String> = state
+        .membership_store
+        .groups_for_member(&auth.sender_address)
+        .into_iter()
+        .filter(|group_id| !state.public_groups.is_public(group_id))
+        .collect();
     group_ids.sort();
     group_ids.dedup();
     let limit = clamp_limit(query.limit) as usize;

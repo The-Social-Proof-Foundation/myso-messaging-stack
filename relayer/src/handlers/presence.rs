@@ -31,7 +31,9 @@ pub async fn get_user_presence(
     let mut entries = Vec::new();
     let mut seen_groups = HashSet::new();
     for group_id in state.membership_store.groups_for_member(&auth.sender_address) {
-        if !seen_groups.insert(group_id.to_ascii_lowercase()) {
+        if !seen_groups.insert(group_id.to_ascii_lowercase())
+            || state.public_groups.is_public(&group_id)
+        {
             continue;
         }
         for member in state.membership_store.list_member_addresses(&group_id) {

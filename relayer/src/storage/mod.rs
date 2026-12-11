@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 pub mod adapter;
 pub mod agent_groups;
+pub mod public_groups;
 pub mod workflow_items;
 
 pub use workflow_items::{
@@ -24,6 +25,9 @@ pub use agent_groups::{
     PostgresAgentGroupStore,
 };
 pub use memory::InMemoryStorage;
+pub use public_groups::{
+    create_public_group_store_async, InMemoryPublicGroupStore, PublicGroupStore, PublicInsert,
+};
 pub use postgres::create_postgres_storage;
 
 /// Storage backend type configuration
