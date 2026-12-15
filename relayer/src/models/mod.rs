@@ -33,7 +33,7 @@ pub use message_attribution::MessageAttribution;
 pub use paid_escrow::PaidEscrowRecord;
 pub use public_group::{
     PublicAttachment, PublicAttachmentRef, PublicGroup, PublicMessage, PublicMessageSignature,
-    PublicReport,
+    PublicRemoval, PublicReport, PublicRestriction,
 };
 pub use push_device::PushTokenRecord;
 pub use system_message::{MessageKind, SystemMessageWire, SystemMetadataV1, SystemType};

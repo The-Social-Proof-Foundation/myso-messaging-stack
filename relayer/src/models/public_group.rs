@@ -30,6 +30,9 @@ pub struct PublicGroup {
     /// Domains new accounts may link to (`link_allowlist` metadata, comma-separated).
     pub link_allowlist: Vec<String>,
     pub hidden: bool,
+    /// Set when staff take the group down: it leaves discovery and stops taking posts.
+    #[serde(default)]
+    pub taken_down_at: Option<DateTime<Utc>>,
     pub last_order: i64,
     pub last_message_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -54,10 +57,15 @@ impl PublicGroup {
             moderators: vec![],
             link_allowlist: vec![],
             hidden: false,
+            taken_down_at: None,
             last_order: 0,
             last_message_at: None,
             created_at: now,
         }
+    }
+
+    pub fn is_taken_down(&self) -> bool {
+        self.taken_down_at.is_some()
     }
 
     pub fn is_staff(&self, wallet: &str) -> bool {
@@ -134,6 +142,40 @@ pub struct PublicAttachmentRef {
 pub const REPORT_OPEN: &str = "open";
 pub const REPORT_DISMISSED: &str = "dismissed";
 pub const REPORT_ACTIONED: &str = "actioned";
+
+pub const RESTRICTION_MUTED: &str = "muted";
+pub const RESTRICTION_BANNED: &str = "banned";
+
+/// A wallet's moderation limit on posting in any public group. A mute ends at `until`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PublicRestriction {
+    pub wallet: String,
+    pub kind: String,
+    pub until: Option<DateTime<Utc>>,
+    pub reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl PublicRestriction {
+    pub fn is_active(&self, now: DateTime<Utc>) -> bool {
+        match self.kind.as_str() {
+            RESTRICTION_BANNED => true,
+            RESTRICTION_MUTED => self.until.is_some_and(|until| until > now),
+            _ => false,
+        }
+    }
+}
+
+/// A message hidden by automatic moderation, kept for the group staff's daily digest.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PublicRemoval {
+    pub message_id: Uuid,
+    pub group_id: String,
+    pub sender: String,
+    pub poster_label: Option<String>,
+    pub rule: String,
+    pub removed_at: DateTime<Utc>,
+}
 
 /// A member's report on a public group (`message_id` none) or one of its messages.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

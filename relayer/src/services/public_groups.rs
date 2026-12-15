@@ -105,7 +105,7 @@ impl PublicGroupRegistry {
             .read()
             .expect("public group registry poisoned")
             .values()
-            .filter(|g| !g.hidden)
+            .filter(|g| !g.hidden && !g.is_taken_down())
             .filter(|g| {
                 query.as_deref().is_none_or(|q| {
                     g.name.to_ascii_lowercase().contains(q)
@@ -163,6 +163,25 @@ impl PublicGroupRegistry {
                 return true;
             }
             group.hidden = hidden;
+            group.clone()
+        };
+        if let Err(e) = self.store.upsert_group(&updated).await {
+            warn!("public group {} persist failed: {e}", updated.group_id);
+        }
+        true
+    }
+
+    /// Takes a group down or restores it. Returns false for an unknown group.
+    pub async fn set_taken_down(&self, group_id: &str, taken_down: bool) -> bool {
+        let updated = {
+            let mut groups = self.groups.write().expect("public group registry poisoned");
+            let Some(group) = groups.get_mut(&group_id.to_ascii_lowercase()) else {
+                return false;
+            };
+            if group.is_taken_down() == taken_down {
+                return true;
+            }
+            group.taken_down_at = taken_down.then(Utc::now);
             group.clone()
         };
         if let Err(e) = self.store.upsert_group(&updated).await {

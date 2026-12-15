@@ -260,6 +260,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
     if config.public_groups_enabled && app_state.push_service.is_enabled() {
         tokio::spawn(crate::handlers::public_groups::run_public_digests(app_state.clone()));
+        tokio::spawn(crate::handlers::public_groups::run_moderation_digests(app_state.clone()));
     }
 
     let confirmation_state = app_state.clone();
@@ -514,6 +515,18 @@ pub fn build_router(app_state: AppState, auth_state: AuthState, config: &Config)
             .route(
                 "/internal/public-reports/resolve",
                 post(public_groups::resolve_public_reports),
+            )
+            .route(
+                "/internal/public-messages/hide",
+                post(public_groups::moderation_hide_message),
+            )
+            .route(
+                "/internal/public-restrictions",
+                post(public_groups::moderation_set_restriction),
+            )
+            .route(
+                "/internal/public-groups/takedown",
+                post(public_groups::moderation_takedown_group),
             )
             .layer(middleware::from_fn_with_state(
                 InternalSyncState {

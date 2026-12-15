@@ -366,3 +366,94 @@ async fn addressed_count_covers_mentions_and_replies() {
     assert_eq!(store.count_addressed_after(&group, "0xbob", 0, 1).await.unwrap(), 1);
     assert_eq!(store.count_addressed_after(&group, "0xalice", 0, 100).await.unwrap(), 0);
 }
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing at a test Postgres database"]
+async fn takedown_restrictions_and_removals_persist() {
+    use messaging_relayer::models::{PublicRemoval, PublicRestriction};
+
+    let (store, group) = store_with_group().await;
+    let mut row = store
+        .load_groups()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|g| g.group_id == group)
+        .unwrap();
+    assert!(row.taken_down_at.is_none());
+    row.taken_down_at = Some(Utc::now());
+    store.upsert_group(&row).await.unwrap();
+    let reloaded = store
+        .load_groups()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|g| g.group_id == group)
+        .unwrap();
+    assert!(reloaded.is_taken_down());
+
+    let wallet = format!("0x{}", Uuid::new_v4().simple());
+    assert!(store.get_restriction(&wallet).await.unwrap().is_none());
+    let until = Utc::now() + chrono::Duration::hours(24);
+    store
+        .set_restriction(PublicRestriction {
+            wallet: wallet.to_uppercase().replace("0X", "0x"),
+            kind: "muted".into(),
+            until: Some(until),
+            reason: Some("Spam".into()),
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    let muted = store.get_restriction(&wallet).await.unwrap().unwrap();
+    assert_eq!(muted.kind, "muted");
+    assert!(muted.is_active(Utc::now()));
+    assert!(!muted.is_active(until + chrono::Duration::seconds(1)));
+    store
+        .set_restriction(PublicRestriction {
+            wallet: wallet.clone(),
+            kind: "banned".into(),
+            until: None,
+            reason: None,
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.get_restriction(&wallet).await.unwrap().unwrap().kind, "banned");
+    assert!(store.clear_restriction(&wallet).await.unwrap());
+    assert!(!store.clear_restriction(&wallet).await.unwrap());
+
+    let inserted = store
+        .insert_message(message(&group, "0xalice", "rm1"), signature(false))
+        .await
+        .unwrap();
+    let removal = PublicRemoval {
+        message_id: inserted.message.id,
+        group_id: group.clone(),
+        sender: "0xalice".into(),
+        poster_label: Some("Alice @alice".into()),
+        rule: "Spam".into(),
+        removed_at: Utc::now(),
+    };
+    store.record_removal(removal.clone()).await.unwrap();
+    store.record_removal(removal.clone()).await.unwrap();
+    store.forget_removal(inserted.message.id).await.unwrap();
+    store.record_removal(removal.clone()).await.unwrap();
+    let taken: Vec<PublicRemoval> = store
+        .take_undigested_removals()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.group_id == group)
+        .collect();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].poster_label.as_deref(), Some("Alice @alice"));
+    let again: Vec<PublicRemoval> = store
+        .take_undigested_removals()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.group_id == group)
+        .collect();
+    assert!(again.is_empty());
+}

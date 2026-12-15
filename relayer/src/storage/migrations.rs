@@ -102,6 +102,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
         39,
         include_str!("../../migrations/039_public_group_moderators.sql"),
     ),
+    (40, include_str!("../../migrations/040_public_moderation.sql")),
 ];
 
 /// Strip line comments, then split into individual SQL statements.

@@ -27,7 +27,9 @@ use uuid::Uuid;
 use crate::auth::schemes::SignatureScheme;
 use crate::auth::signature::verify_signature;
 use crate::auth::{AuthContext, MessagingPermission};
-use crate::models::public_group::POSTING_ADMINS_ONLY;
+use crate::models::public_group::{
+    POSTING_ADMINS_ONLY, RESTRICTION_BANNED, RESTRICTION_MUTED,
+};
 use crate::models::{
     PublicAttachment, PublicAttachmentRef, PublicGroup, PublicMessage, PublicMessageSignature,
 };
@@ -36,6 +38,7 @@ use crate::services::account_age::AccountAge;
 use crate::services::public_limits::{
     IpBucket, Limited, LINK_MIN_ACCOUNT_AGE, MAX_MENTIONS, NEW_ACCOUNT_AGE,
 };
+use crate::services::public_moderation::{PublicAttachmentScan, PublicScanJob};
 use crate::services::public_push::{split_addressed, PushMode};
 use crate::services::realtime::{PublicFrame, RealtimeEvent};
 use crate::state::AppState;
@@ -251,11 +254,14 @@ pub struct PublicGroupResponse {
     pub latest_order: i64,
     pub last_message_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    /// Staff took the group down: its messages are no longer served and it takes no posts.
+    pub taken_down: bool,
 }
 
 impl From<PublicGroup> for PublicGroupResponse {
     fn from(g: PublicGroup) -> Self {
         Self {
+            taken_down: g.is_taken_down(),
             join_open: g.join_mode == crate::models::public_group::JOIN_MODE_OPEN,
             announcements_only: g.posting_mode == POSTING_ADMINS_ONLY,
             group_id: g.group_id,
@@ -383,6 +389,73 @@ fn validate_post(req: &CreatePublicMessageRequest, now_ms: i64) -> Result<Valida
     })
 }
 
+fn group_removed() -> ApiError {
+    ApiError::ForbiddenWithCode {
+        code: "GROUP_REMOVED",
+        message: "This group was removed for breaking the rules".into(),
+    }
+}
+
+/// Rejects posts from wallets muted or banned from public groups.
+async fn check_restriction(state: &AppState, wallet: &str) -> Result<(), ApiError> {
+    let Some(restriction) = state.public_groups.store().get_restriction(wallet).await? else {
+        return Ok(());
+    };
+    let now = Utc::now();
+    if !restriction.is_active(now) {
+        return Ok(());
+    }
+    if restriction.kind == RESTRICTION_BANNED {
+        return Err(ApiError::ForbiddenWithCode {
+            code: "PUBLIC_BANNED",
+            message: "You can no longer post in public groups because of repeated rule violations"
+                .into(),
+        });
+    }
+    let remaining = restriction.until.map(|until| until - now).unwrap_or_default();
+    Err(ApiError::ForbiddenWithCode {
+        code: "PUBLIC_MUTED",
+        message: format!(
+            "You're muted in public groups. You can post again in {}",
+            short_duration(remaining)
+        ),
+    })
+}
+
+/// "23h", "45m", or "1m" at the least.
+pub fn short_duration(d: chrono::Duration) -> String {
+    let minutes = d.num_minutes().max(1);
+    if minutes >= 60 {
+        format!("{}h", (minutes + 59) / 60)
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+fn submit_scan(state: &AppState, message: &PublicMessage) {
+    if !state.public_moderation.is_active() {
+        return;
+    }
+    let link_hosts: Vec<String> = message.text.split_whitespace().filter_map(link_host).collect();
+    state.public_moderation.submit(PublicScanJob {
+        message_id: message.id,
+        group_id: message.group_id.clone(),
+        sender: message.sender.clone(),
+        kind: message.kind.clone(),
+        text: message.text.clone(),
+        attachments: message
+            .attachments
+            .iter()
+            .map(|a| PublicAttachmentScan {
+                id: a.id,
+                mime_type: a.mime_type.clone(),
+            })
+            .collect(),
+        link_hosts,
+        created_at: message.created_at.to_rfc3339(),
+    });
+}
+
 fn group_of(auth: &AuthContext) -> String {
     auth.authorized_group.clone().unwrap_or_default()
 }
@@ -399,6 +472,10 @@ pub async fn create_public_message(
         .public_groups
         .get(&group_id)
         .ok_or_else(|| ApiError::NotFound(format!("Public group not found: {group_id}")))?;
+    if group.is_taken_down() {
+        return Err(group_removed());
+    }
+    check_restriction(&state, &sender).await?;
 
     if !state
         .membership_store
@@ -533,6 +610,7 @@ pub async fn create_public_message(
     state
         .public_groups
         .note_message(&group_id, stored.seq, stored.created_at);
+    submit_scan(&state, &stored);
     let wire = PublicMessageResponse::from(stored);
     // Postgres fans out through NOTIFY (every instance, this one included).
     if state.realtime_enabled && state.inline_realtime_publish {
@@ -1178,6 +1256,300 @@ pub async fn resolve_public_reports(
     Ok(Json(ResolveReportsResponse { closed }))
 }
 
+// === Automatic moderation (internal, called by dripdrop-backend) ===
+
+#[derive(Debug, Deserialize)]
+pub struct ModerationHideRequest {
+    pub message_id: Uuid,
+    pub hidden: bool,
+    /// The rule broken, for the group staff's digest. Required when hiding.
+    #[serde(default)]
+    pub rule: Option<String>,
+    /// "Full Name @handle" of the poster, for the digest.
+    #[serde(default)]
+    pub poster_label: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ModerationHideResponse {
+    pub group_id: String,
+    pub sender: String,
+    pub hidden: bool,
+}
+
+/// POST /internal/public-messages/hide — hides or restores a message after an automatic scan.
+pub async fn moderation_hide_message(
+    State(state): State<AppState>,
+    Json(req): Json<ModerationHideRequest>,
+) -> Result<Json<ModerationHideResponse>, ApiError> {
+    let store = state.public_groups.store();
+    let message = store
+        .set_message_hidden(req.message_id, req.hidden)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Message not found: {}", req.message_id)))?;
+    if req.hidden {
+        let rule = req
+            .rule
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .unwrap_or("rules")
+            .to_string();
+        store
+            .record_removal(crate::models::PublicRemoval {
+                message_id: message.id,
+                group_id: message.group_id.clone(),
+                sender: message.sender.clone(),
+                poster_label: req.poster_label.clone().filter(|l| !l.trim().is_empty()),
+                rule,
+                removed_at: Utc::now(),
+            })
+            .await?;
+    } else {
+        store.forget_removal(message.id).await?;
+    }
+    let response = ModerationHideResponse {
+        group_id: message.group_id.clone(),
+        sender: message.sender.clone(),
+        hidden: message.hidden_at.is_some(),
+    };
+    if req.hidden {
+        publish_withheld(&state, message);
+    } else if message.deleted_at.is_none()
+        && state.realtime_enabled
+        && state.inline_realtime_publish
+    {
+        let group_id = message.group_id.clone();
+        state
+            .realtime_hub
+            .publish_public_message(&group_id, PublicFrame::Restored, message.into());
+    }
+    Ok(Json(response))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ModerationRestrictionRequest {
+    pub wallet: String,
+    /// `muted`, `banned` or `none` to lift.
+    pub kind: String,
+    /// When a mute ends.
+    #[serde(default)]
+    pub until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ModerationRestrictionResponse {
+    pub wallet: String,
+    pub kind: String,
+    pub until: Option<DateTime<Utc>>,
+}
+
+/// POST /internal/public-restrictions — mutes, bans or lifts a wallet in every public group.
+pub async fn moderation_set_restriction(
+    State(state): State<AppState>,
+    Json(req): Json<ModerationRestrictionRequest>,
+) -> Result<Json<ModerationRestrictionResponse>, ApiError> {
+    let wallet = req.wallet.trim().to_ascii_lowercase();
+    if wallet.is_empty() {
+        return Err(ApiError::BadRequest("wallet is required".into()));
+    }
+    let store = state.public_groups.store();
+    let (kind, until) = match req.kind.as_str() {
+        "none" => {
+            store.clear_restriction(&wallet).await?;
+            ("none", None)
+        }
+        RESTRICTION_MUTED => {
+            let until = req
+                .until
+                .filter(|u| *u > Utc::now())
+                .ok_or_else(|| ApiError::BadRequest("a mute needs an until in the future".into()))?;
+            (RESTRICTION_MUTED, Some(until))
+        }
+        RESTRICTION_BANNED => (RESTRICTION_BANNED, None),
+        _ => return Err(ApiError::BadRequest("kind must be muted, banned or none".into())),
+    };
+    if kind != "none" {
+        // A ban is never shortened to a mute by a later violation.
+        let existing = store.get_restriction(&wallet).await?;
+        let banned = existing
+            .as_ref()
+            .is_some_and(|r| r.kind == RESTRICTION_BANNED);
+        if !(banned && kind == RESTRICTION_MUTED) {
+            store
+                .set_restriction(crate::models::PublicRestriction {
+                    wallet: wallet.clone(),
+                    kind: kind.to_string(),
+                    until,
+                    reason: req.reason.clone(),
+                    created_at: Utc::now(),
+                })
+                .await?;
+        }
+    }
+    let current = store.get_restriction(&wallet).await?;
+    Ok(Json(ModerationRestrictionResponse {
+        wallet,
+        kind: current
+            .as_ref()
+            .map(|r| r.kind.clone())
+            .unwrap_or_else(|| "none".into()),
+        until: current.and_then(|r| r.until),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ModerationTakedownRequest {
+    pub group_id: String,
+    pub taken_down: bool,
+}
+
+/// POST /internal/public-groups/takedown — staff take a group down or restore it.
+pub async fn moderation_takedown_group(
+    State(state): State<AppState>,
+    Json(req): Json<ModerationTakedownRequest>,
+) -> Result<Json<PublicGroupResponse>, ApiError> {
+    if !state
+        .public_groups
+        .set_taken_down(&req.group_id, req.taken_down)
+        .await
+    {
+        return Err(ApiError::NotFound(format!(
+            "Public group not found: {}",
+            req.group_id
+        )));
+    }
+    Ok(Json(PublicGroupResponse::from(visible_group(
+        &state,
+        &req.group_id,
+    )?)))
+}
+
+pub const PUBLIC_MODERATION_DIGEST_PUSH_KIND: &str = "public_moderation_digest";
+/// The hour (UTC) the daily removal digest goes out.
+pub const MODERATION_DIGEST_HOUR_UTC: u32 = 17;
+const MODERATION_DIGEST_TICK: Duration = Duration::from_secs(10 * 60);
+const DIGEST_SUMMARY_ENTRIES: usize = 3;
+
+/// One line for a group's removals: count, then rule and poster, never the content.
+pub fn moderation_digest_summary(removals: &[crate::models::PublicRemoval]) -> String {
+    let mut entries: Vec<(String, String, usize)> = Vec::new();
+    for removal in removals {
+        let poster = removal
+            .poster_label
+            .clone()
+            .unwrap_or_else(|| short_wallet(&removal.sender));
+        match entries
+            .iter_mut()
+            .find(|(rule, who, _)| *rule == removal.rule && *who == poster)
+        {
+            Some(entry) => entry.2 += 1,
+            None => entries.push((removal.rule.clone(), poster, 1)),
+        }
+    }
+    let count = removals.len();
+    let head = if count == 1 {
+        "1 message removed".to_string()
+    } else {
+        format!("{count} messages removed")
+    };
+    let mut parts: Vec<String> = entries
+        .iter()
+        .take(DIGEST_SUMMARY_ENTRIES)
+        .map(|(rule, poster, n)| {
+            if *n > 1 {
+                format!("{rule} by {poster} ({n})")
+            } else {
+                format!("{rule} by {poster}")
+            }
+        })
+        .collect();
+    if entries.len() > DIGEST_SUMMARY_ENTRIES {
+        parts.push(format!("{} more", entries.len() - DIGEST_SUMMARY_ENTRIES));
+    }
+    format!("{head}: {}", parts.join(", "))
+}
+
+fn short_wallet(wallet: &str) -> String {
+    if wallet.len() > 10 {
+        format!("{}…{}", &wallet[..6], &wallet[wallet.len() - 4..])
+    } else {
+        wallet.to_string()
+    }
+}
+
+/// Once a day, tells each group's admins and moderators what automatic moderation removed.
+pub async fn run_moderation_digests(state: AppState) {
+    use chrono::Timelike;
+    let mut tick = tokio::time::interval(MODERATION_DIGEST_TICK);
+    loop {
+        tick.tick().await;
+        if Utc::now().hour() != MODERATION_DIGEST_HOUR_UTC {
+            continue;
+        }
+        let removals = match state.public_groups.store().take_undigested_removals().await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!("moderation digest: load failed: {e}");
+                continue;
+            }
+        };
+        let mut by_group: std::collections::BTreeMap<String, Vec<crate::models::PublicRemoval>> =
+            std::collections::BTreeMap::new();
+        for removal in removals {
+            by_group
+                .entry(removal.group_id.to_ascii_lowercase())
+                .or_default()
+                .push(removal);
+        }
+        for (group_id, removals) in by_group {
+            send_moderation_digest(&state, &group_id, &removals).await;
+        }
+    }
+}
+
+async fn send_moderation_digest(
+    state: &AppState,
+    group_id: &str,
+    removals: &[crate::models::PublicRemoval],
+) {
+    let Some(group) = state.public_groups.get(group_id) else {
+        return;
+    };
+    let recipients = group.staff.clone();
+    if recipients.is_empty() || removals.is_empty() {
+        return;
+    }
+    let wire = serde_json::json!({
+        "group_id": group.group_id,
+        "group_name": group.name,
+        "count": removals.len(),
+        "summary": moderation_digest_summary(removals),
+    });
+    let attribution = crate::models::MessageAttribution::human_message();
+    let member_count = recipients.len();
+    state
+        .push_service
+        .push_to_recipients(
+            &state.storage,
+            &state.notification_push,
+            state.push_service.visible_alerts(),
+            &crate::services::push::PushMessage {
+                group_id: &group.group_id,
+                message_id: Uuid::new_v4(),
+                sender: "",
+                attribution: &attribution,
+                message_kind: PUBLIC_MODERATION_DIGEST_PUSH_KIND,
+                message_wire: Some(&wire),
+            },
+            recipients,
+            member_count,
+        )
+        .await;
+}
+
 // === Signed-out reads ===
 
 async fn check_ip(state: &AppState, headers: &HeaderMap, bucket: IpBucket) -> Result<(), ApiError> {
@@ -1186,6 +1558,15 @@ async fn check_ip(state: &AppState, headers: &HeaderMap, bucket: IpBucket) -> Re
         .check_ip(&client_ip(headers), bucket)
         .await
         .map_err(limited)
+}
+
+/// Like `visible_group`, but a taken-down group's messages are no longer served.
+fn readable_group(state: &AppState, group_id: &str) -> Result<PublicGroup, ApiError> {
+    let group = visible_group(state, group_id)?;
+    if group.is_taken_down() {
+        return Err(group_removed());
+    }
+    Ok(group)
 }
 
 /// Reported groups only leave discovery (`hidden`); their own pages, links and feed still work.
@@ -1275,7 +1656,7 @@ pub async fn get_public_messages(
     Query(q): Query<HistoryQuery>,
 ) -> Result<Response, ApiError> {
     check_ip(&state, &headers, IpBucket::History).await?;
-    let group = visible_group(&state, &group_id)?;
+    let group = readable_group(&state, &group_id)?;
     if q.before_order.is_some() && q.after_order.is_some() {
         return Err(ApiError::BadRequest(
             "use before_order or after_order, not both".into(),
@@ -1546,7 +1927,7 @@ pub async fn public_ws(
         return Err(ApiError::NotFound("Realtime disabled".into()));
     }
     check_ip(&state, &headers, IpBucket::Reconnect).await?;
-    let group = visible_group(&state, &group_id)?;
+    let group = readable_group(&state, &group_id)?;
     let permit = state
         .public_limits
         .acquire_ws(&client_ip(&headers))

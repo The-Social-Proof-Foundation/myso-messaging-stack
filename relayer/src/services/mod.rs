@@ -18,6 +18,7 @@ pub mod file_storage_sync;
 pub mod presence_sync;
 pub mod public_groups;
 pub mod public_limits;
+pub mod public_moderation;
 pub mod public_online;
 pub mod public_push;
 pub mod notification_push_store;

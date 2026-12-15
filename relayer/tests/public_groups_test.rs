@@ -942,3 +942,232 @@ async fn joined_public_groups_are_listed_apart_from_encrypted_chats() {
     assert_eq!(status, StatusCode::OK, "{chats}");
     assert_eq!(chats["group_ids"], json!([private]));
 }
+
+fn internal_post(path: &str, body: Value) -> Request<Body> {
+    Request::post(path)
+        .header("x-internal-sync-secret", REVIEW_SECRET)
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn moderation_hides_and_restores_a_message_and_queues_the_digest() {
+    let (app, state, membership) = app();
+    let author = Signer::new(1);
+    create_group(&state, "0xcreator").await;
+    join(&membership, &author.address());
+    let (_, created) = send(
+        &app,
+        signed_post(&author, "/v1/public-messages", &post_body(&author, "bad words")),
+    )
+    .await;
+
+    let (status, hidden) = send(
+        &app,
+        internal_post(
+            "/internal/public-messages/hide",
+            json!({ "message_id": created["id"], "hidden": true, "rule": "Hate", "poster_label": "Ann Lee @ann" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{hidden}");
+    assert_eq!(hidden["hidden"], true);
+    assert_eq!(hidden["sender"], author.address());
+    let (_, page) = send(&app, get(&format!("/v1/public-groups/{GROUP}/messages"))).await;
+    assert_eq!(page["messages"][0]["hidden"], true);
+    assert!(page["messages"][0]["text"].is_null());
+
+    let (status, _) = send(
+        &app,
+        internal_post(
+            "/internal/public-messages/hide",
+            json!({ "message_id": created["id"], "hidden": false }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, page) = send(&app, get(&format!("/v1/public-groups/{GROUP}/messages"))).await;
+    assert_eq!(page["messages"][0]["text"], "bad words");
+    let store = state.public_groups.store();
+    assert!(store.take_undigested_removals().await.unwrap().is_empty(), "restored removals leave the digest");
+
+    send(
+        &app,
+        internal_post(
+            "/internal/public-messages/hide",
+            json!({ "message_id": created["id"], "hidden": true, "rule": "Hate", "poster_label": "Ann Lee @ann" }),
+        ),
+    )
+    .await;
+    let removals = store.take_undigested_removals().await.unwrap();
+    assert_eq!(removals.len(), 1);
+    assert_eq!(removals[0].rule, "Hate");
+    assert!(store.take_undigested_removals().await.unwrap().is_empty(), "each removal goes out once");
+
+    let (status, _) = send(
+        &app,
+        Request::post("/internal/public-messages/hide")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "message_id": created["id"], "hidden": true }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "needs the service secret");
+}
+
+#[tokio::test]
+async fn muted_wallets_wait_and_banned_wallets_cannot_post() {
+    let (app, state, membership) = app();
+    let author = Signer::new(1);
+    create_group(&state, "0xcreator").await;
+    join(&membership, &author.address());
+    let wallet = author.address();
+
+    let until = Utc::now() + chrono::Duration::hours(24);
+    let (status, muted) = send(
+        &app,
+        internal_post(
+            "/internal/public-restrictions",
+            json!({ "wallet": wallet, "kind": "muted", "until": until }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{muted}");
+    assert_eq!(muted["kind"], "muted");
+    let (status, body) = send(
+        &app,
+        signed_post(&author, "/v1/public-messages", &post_body(&author, "hi")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "PUBLIC_MUTED");
+    assert!(body["error"].as_str().unwrap().ends_with("in 24h"), "{body}");
+
+    state
+        .public_groups
+        .store()
+        .set_restriction(messaging_relayer::models::PublicRestriction {
+            wallet: wallet.clone(),
+            kind: "muted".into(),
+            until: Some(Utc::now() - chrono::Duration::minutes(1)),
+            reason: None,
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    let (status, _) = send(
+        &app,
+        signed_post(&author, "/v1/public-messages", &post_body(&author, "back again")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "an expired mute lets them post");
+
+    send(
+        &app,
+        internal_post("/internal/public-restrictions", json!({ "wallet": wallet, "kind": "banned" })),
+    )
+    .await;
+    let (_, still_banned) = send(
+        &app,
+        internal_post(
+            "/internal/public-restrictions",
+            json!({ "wallet": wallet, "kind": "muted", "until": until }),
+        ),
+    )
+    .await;
+    assert_eq!(still_banned["kind"], "banned", "a mute never shortens a ban");
+    let (status, body) = send(
+        &app,
+        signed_post(&author, "/v1/public-messages", &post_body(&author, "hi")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "PUBLIC_BANNED");
+
+    let (_, lifted) = send(
+        &app,
+        internal_post("/internal/public-restrictions", json!({ "wallet": wallet, "kind": "none" })),
+    )
+    .await;
+    assert_eq!(lifted["kind"], "none");
+    let (status, _) = send(
+        &app,
+        signed_post(&author, "/v1/public-messages", &post_body(&author, "hi again")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn taken_down_groups_leave_explore_and_stop_serving() {
+    let (app, state, membership) = app();
+    let author = Signer::new(1);
+    create_group(&state, "0xcreator").await;
+    join(&membership, &author.address());
+
+    let (status, group) = send(
+        &app,
+        internal_post("/internal/public-groups/takedown", json!({ "group_id": GROUP, "taken_down": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{group}");
+    assert_eq!(group["taken_down"], true);
+
+    let (_, list) = send(&app, get("/v1/public-groups")).await;
+    assert!(list["groups"].as_array().unwrap().is_empty());
+    let (status, detail) = send(&app, get(&format!("/v1/public-groups/{GROUP}"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["taken_down"], true);
+    let (status, body) = send(&app, get(&format!("/v1/public-groups/{GROUP}/messages"))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "GROUP_REMOVED");
+    let (status, body) = send(
+        &app,
+        signed_post(&author, "/v1/public-messages", &post_body(&author, "hello")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "GROUP_REMOVED");
+
+    send(
+        &app,
+        internal_post("/internal/public-groups/takedown", json!({ "group_id": GROUP, "taken_down": false })),
+    )
+    .await;
+    let (_, list) = send(&app, get("/v1/public-groups")).await;
+    assert_eq!(list["groups"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn digest_summary_names_rule_and_poster_not_content() {
+    use messaging_relayer::handlers::public_groups::moderation_digest_summary;
+    use messaging_relayer::models::PublicRemoval;
+    let removal = |rule: &str, label: Option<&str>| PublicRemoval {
+        message_id: uuid::Uuid::new_v4(),
+        group_id: GROUP.into(),
+        sender: "0x1234567890abcdef".into(),
+        poster_label: label.map(str::to_string),
+        rule: rule.into(),
+        removed_at: Utc::now(),
+    };
+    let summary = moderation_digest_summary(&[
+        removal("Spam", Some("Ann Lee @ann")),
+        removal("Spam", Some("Ann Lee @ann")),
+        removal("Hate", None),
+    ]);
+    assert_eq!(summary, "3 messages removed: Spam by Ann Lee @ann (2), Hate by 0x1234…cdef");
+    assert_eq!(
+        moderation_digest_summary(&[removal("Spam", Some("Bo @bo"))]),
+        "1 message removed: Spam by Bo @bo"
+    );
+}
+
+#[test]
+fn short_duration_rounds_up() {
+    use messaging_relayer::handlers::public_groups::short_duration;
+    assert_eq!(short_duration(chrono::Duration::hours(24)), "24h");
+    assert_eq!(short_duration(chrono::Duration::minutes(61)), "2h");
+    assert_eq!(short_duration(chrono::Duration::minutes(45)), "45m");
+    assert_eq!(short_duration(chrono::Duration::seconds(5)), "1m");
+}

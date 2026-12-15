@@ -23,6 +23,7 @@ use crate::services::mls_store::MlsStore;
 use crate::services::notification_push_store::NotificationPushStore;
 use crate::services::push::PushService;
 use crate::services::realtime::RealtimeHub;
+use crate::services::public_moderation::PublicModerationNotifier;
 use crate::services::share_webhook::ShareWebhookNotifier;
 use crate::services::AttributionVerifyService;
 use crate::storage::{AgentGroupStore, InMemoryPublicGroupStore, StorageAdapter, WorkflowStore};
@@ -98,6 +99,8 @@ pub struct AppState {
     pub begin_chat_notify: BeginChatNotify,
     /// Optional dripdrop share-count webhook (kind=post).
     pub share_webhook: ShareWebhookNotifier,
+    /// Sends new public-group messages to dripdrop-backend for automatic moderation.
+    pub public_moderation: PublicModerationNotifier,
     /// Encrypted chat attachment blobs (R2). None when R2 is not configured.
     pub attachment_store: Option<Arc<dyn crate::archive::ObjectStore>>,
     /// Public groups mirrored from chain, with their message store.
@@ -202,6 +205,7 @@ impl AppState {
             archive_read,
             begin_chat_notify,
             share_webhook: ShareWebhookNotifier::from_env(),
+            public_moderation: PublicModerationNotifier::from_env(),
             attachment_store: None,
             public_groups: Arc::new(PublicGroupRegistry::new(Arc::new(
                 InMemoryPublicGroupStore::new(),

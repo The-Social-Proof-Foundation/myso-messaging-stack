@@ -16,7 +16,8 @@ use uuid::Uuid;
 use crate::auth::MembershipStoreType;
 use crate::models::public_group::REPORT_OPEN;
 use crate::models::{
-    PublicAttachment, PublicGroup, PublicMessage, PublicMessageSignature, PublicReport,
+    PublicAttachment, PublicGroup, PublicMessage, PublicMessageSignature, PublicRemoval,
+    PublicReport, PublicRestriction,
 };
 use crate::services::realtime::{
     PublicMessageNotifyEvent, MESSAGE_EVENTS_CHANNEL, PUBLIC_MESSAGE_CREATED_EVENT_TYPE,
@@ -105,6 +106,23 @@ pub trait PublicGroupStore: Send + Sync {
         message_id: Option<Uuid>,
         status: &str,
     ) -> StorageResult<u64>;
+
+    async fn get_restriction(&self, wallet: &str) -> StorageResult<Option<PublicRestriction>>;
+
+    /// Stores or replaces the wallet's restriction.
+    async fn set_restriction(&self, restriction: PublicRestriction) -> StorageResult<()>;
+
+    /// Returns false when the wallet had no restriction.
+    async fn clear_restriction(&self, wallet: &str) -> StorageResult<bool>;
+
+    /// Records an automatic removal once per message.
+    async fn record_removal(&self, removal: PublicRemoval) -> StorageResult<()>;
+
+    /// Drops a removal that was undone before its digest went out.
+    async fn forget_removal(&self, message_id: Uuid) -> StorageResult<()>;
+
+    /// Marks every removal not yet in a digest as sent and returns them, oldest first.
+    async fn take_undigested_removals(&self) -> StorageResult<Vec<PublicRemoval>>;
 }
 
 // === In-memory ===
@@ -118,6 +136,8 @@ struct MemoryState {
     signatures: HashMap<Uuid, PublicMessageSignature>,
     reports: Vec<PublicReport>,
     attachments: HashMap<Uuid, PublicAttachment>,
+    restrictions: HashMap<String, PublicRestriction>,
+    removals: Vec<(PublicRemoval, bool)>,
 }
 
 /// In-memory store for local dev and tests (paired with `MEMBERSHIP_STORE_TYPE=memory`).
@@ -372,6 +392,49 @@ impl PublicGroupStore for InMemoryPublicGroupStore {
         }
         Ok(closed)
     }
+    async fn get_restriction(&self, wallet: &str) -> StorageResult<Option<PublicRestriction>> {
+        let state = self.state.read().map_err(poisoned)?;
+        Ok(state.restrictions.get(&wallet.to_ascii_lowercase()).cloned())
+    }
+
+    async fn set_restriction(&self, restriction: PublicRestriction) -> StorageResult<()> {
+        let mut state = self.state.write().map_err(poisoned)?;
+        let key = restriction.wallet.to_ascii_lowercase();
+        state.restrictions.insert(key, restriction);
+        Ok(())
+    }
+
+    async fn clear_restriction(&self, wallet: &str) -> StorageResult<bool> {
+        let mut state = self.state.write().map_err(poisoned)?;
+        Ok(state.restrictions.remove(&wallet.to_ascii_lowercase()).is_some())
+    }
+
+    async fn record_removal(&self, removal: PublicRemoval) -> StorageResult<()> {
+        let mut state = self.state.write().map_err(poisoned)?;
+        if !state.removals.iter().any(|(r, _)| r.message_id == removal.message_id) {
+            state.removals.push((removal, false));
+        }
+        Ok(())
+    }
+
+    async fn forget_removal(&self, message_id: Uuid) -> StorageResult<()> {
+        let mut state = self.state.write().map_err(poisoned)?;
+        state
+            .removals
+            .retain(|(r, digested)| *digested || r.message_id != message_id);
+        Ok(())
+    }
+
+    async fn take_undigested_removals(&self) -> StorageResult<Vec<PublicRemoval>> {
+        let mut state = self.state.write().map_err(poisoned)?;
+        let mut taken = Vec::new();
+        for (removal, digested) in state.removals.iter_mut().filter(|(_, d)| !*d) {
+            *digested = true;
+            taken.push(removal.clone());
+        }
+        taken.sort_by_key(|r| r.removed_at);
+        Ok(taken)
+    }
 }
 
 // === Postgres ===
@@ -444,7 +507,7 @@ const REPORT_COLUMNS: &str =
 
 const GROUP_COLUMNS: &str = "group_id, uuid, creator, name, handle, avatar_url, rules, join_mode, \
     slow_mode_secs, posting_mode, member_cap, member_count, staff, moderators, link_allowlist, \
-    hidden, last_order, last_message_at, created_at";
+    hidden, taken_down_at, last_order, last_message_at, created_at";
 
 fn op_failed(e: sqlx::Error) -> StorageError {
     StorageError::OperationFailed(e.to_string())
@@ -473,8 +536,8 @@ impl PublicGroupStore for PostgresPublicGroupStore {
             r#"INSERT INTO public_groups (
                 group_id, uuid, creator, name, handle, avatar_url, rules, join_mode,
                 slow_mode_secs, posting_mode, member_cap, member_count, staff, hidden,
-                link_allowlist, moderators, last_order, last_message_at, created_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $16, $17, 0, NULL, $15)
+                link_allowlist, moderators, taken_down_at, last_order, last_message_at, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $16, $17, $18, 0, NULL, $15)
             ON CONFLICT (group_id) DO UPDATE SET
                 uuid = EXCLUDED.uuid,
                 creator = EXCLUDED.creator,
@@ -490,7 +553,8 @@ impl PublicGroupStore for PostgresPublicGroupStore {
                 staff = EXCLUDED.staff,
                 hidden = EXCLUDED.hidden,
                 link_allowlist = EXCLUDED.link_allowlist,
-                moderators = EXCLUDED.moderators"#,
+                moderators = EXCLUDED.moderators,
+                taken_down_at = EXCLUDED.taken_down_at"#,
         )
         .bind(&group.group_id)
         .bind(&group.uuid)
@@ -509,6 +573,7 @@ impl PublicGroupStore for PostgresPublicGroupStore {
         .bind(group.created_at)
         .bind(Json(&group.link_allowlist))
         .bind(Json(&group.moderators))
+        .bind(group.taken_down_at)
         .execute(&self.pool)
         .await
         .map_err(op_failed)?;
@@ -875,6 +940,121 @@ impl PublicGroupStore for PostgresPublicGroupStore {
         .map_err(op_failed)?;
         Ok(result.rows_affected())
     }
+    async fn get_restriction(&self, wallet: &str) -> StorageResult<Option<PublicRestriction>> {
+        let row = sqlx::query_as::<_, PublicRestrictionRow>(
+            "SELECT wallet, kind, until, reason, created_at FROM public_restrictions \
+             WHERE wallet = $1",
+        )
+        .bind(wallet.to_ascii_lowercase())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(op_failed)?;
+        Ok(row.map(|r| PublicRestriction {
+            wallet: r.wallet,
+            kind: r.kind,
+            until: r.until,
+            reason: r.reason,
+            created_at: r.created_at,
+        }))
+    }
+
+    async fn set_restriction(&self, r: PublicRestriction) -> StorageResult<()> {
+        sqlx::query(
+            "INSERT INTO public_restrictions (wallet, kind, until, reason, created_at) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (wallet) DO UPDATE SET kind = EXCLUDED.kind, until = EXCLUDED.until, \
+             reason = EXCLUDED.reason, created_at = EXCLUDED.created_at",
+        )
+        .bind(r.wallet.to_ascii_lowercase())
+        .bind(&r.kind)
+        .bind(r.until)
+        .bind(&r.reason)
+        .bind(r.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(op_failed)?;
+        Ok(())
+    }
+
+    async fn clear_restriction(&self, wallet: &str) -> StorageResult<bool> {
+        let result = sqlx::query("DELETE FROM public_restrictions WHERE wallet = $1")
+            .bind(wallet.to_ascii_lowercase())
+            .execute(&self.pool)
+            .await
+            .map_err(op_failed)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn record_removal(&self, r: PublicRemoval) -> StorageResult<()> {
+        sqlx::query(
+            "INSERT INTO public_moderation_removals \
+             (message_id, group_id, sender, poster_label, rule, removed_at) \
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (message_id) DO NOTHING",
+        )
+        .bind(r.message_id)
+        .bind(&r.group_id)
+        .bind(&r.sender)
+        .bind(&r.poster_label)
+        .bind(&r.rule)
+        .bind(r.removed_at)
+        .execute(&self.pool)
+        .await
+        .map_err(op_failed)?;
+        Ok(())
+    }
+
+    async fn forget_removal(&self, message_id: Uuid) -> StorageResult<()> {
+        sqlx::query(
+            "DELETE FROM public_moderation_removals WHERE message_id = $1 AND digested_at IS NULL",
+        )
+        .bind(message_id)
+        .execute(&self.pool)
+        .await
+        .map_err(op_failed)?;
+        Ok(())
+    }
+
+    async fn take_undigested_removals(&self) -> StorageResult<Vec<PublicRemoval>> {
+        let mut rows = sqlx::query_as::<_, PublicRemovalRow>(
+            "UPDATE public_moderation_removals SET digested_at = NOW() \
+             WHERE digested_at IS NULL \
+             RETURNING message_id, group_id, sender, poster_label, rule, removed_at",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(op_failed)?;
+        rows.sort_by_key(|r| r.removed_at);
+        Ok(rows
+            .into_iter()
+            .map(|r| PublicRemoval {
+                message_id: r.message_id,
+                group_id: r.group_id,
+                sender: r.sender,
+                poster_label: r.poster_label,
+                rule: r.rule,
+                removed_at: r.removed_at,
+            })
+            .collect())
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct PublicRestrictionRow {
+    wallet: String,
+    kind: String,
+    until: Option<DateTime<Utc>>,
+    reason: Option<String>,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(sqlx::FromRow)]
+struct PublicRemovalRow {
+    message_id: Uuid,
+    group_id: String,
+    sender: String,
+    poster_label: Option<String>,
+    rule: String,
+    removed_at: DateTime<Utc>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -936,6 +1116,7 @@ struct PublicGroupRow {
     moderators: Json<Vec<String>>,
     link_allowlist: Json<Vec<String>>,
     hidden: bool,
+    taken_down_at: Option<DateTime<Utc>>,
     last_order: i64,
     last_message_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
@@ -960,6 +1141,7 @@ impl From<PublicGroupRow> for PublicGroup {
             moderators: r.moderators.0,
             link_allowlist: r.link_allowlist.0,
             hidden: r.hidden,
+            taken_down_at: r.taken_down_at,
             last_order: r.last_order,
             last_message_at: r.last_message_at,
             created_at: r.created_at,
