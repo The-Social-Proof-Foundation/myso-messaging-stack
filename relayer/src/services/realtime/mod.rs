@@ -42,6 +42,7 @@ pub const PUBLIC_MESSAGE_CREATED_EVENT_TYPE: &str = "public_message.created";
 pub const PUBLIC_MESSAGE_DELETED_EVENT_TYPE: &str = "public_message.deleted";
 /// A message hidden after reports that a review restored.
 pub const PUBLIC_MESSAGE_RESTORED_EVENT_TYPE: &str = "public_message.restored";
+pub const PUBLIC_MESSAGE_REACTED_EVENT_TYPE: &str = "public_message.reacted";
 
 /// What happened to a public message, as sent to open threads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +51,8 @@ pub enum PublicFrame {
     /// Deleted, or hidden pending review: content is withheld.
     Withheld,
     Restored,
+    /// Reactions changed; the message carries its new reaction summaries.
+    Reacted,
 }
 
 impl PublicFrame {
@@ -58,11 +61,12 @@ impl PublicFrame {
             Self::Created => PUBLIC_MESSAGE_CREATED_EVENT_TYPE,
             Self::Withheld => PUBLIC_MESSAGE_DELETED_EVENT_TYPE,
             Self::Restored => PUBLIC_MESSAGE_RESTORED_EVENT_TYPE,
+            Self::Reacted => PUBLIC_MESSAGE_REACTED_EVENT_TYPE,
         }
     }
 
     pub fn from_event_type(event_type: &str) -> Option<Self> {
-        [Self::Created, Self::Withheld, Self::Restored]
+        [Self::Created, Self::Withheld, Self::Restored, Self::Reacted]
             .into_iter()
             .find(|f| f.event_type() == event_type)
     }

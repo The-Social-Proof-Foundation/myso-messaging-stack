@@ -63,6 +63,9 @@ const SPAM_MUTE: Duration = Duration::from_secs(600);
 const LAST_POST_TTL: Duration = Duration::from_secs(86_400);
 /// Accounts younger than [`NEW_ACCOUNT_AGE`] post at most once per this interval.
 const NEW_ACCOUNT_POST_INTERVAL: Duration = Duration::from_secs(30);
+const REACTIONS_PER_WALLET: (usize, Duration) = (60, Duration::from_secs(60));
+/// One reaction push per reactor and message in this window, so toggling doesn't spam the author.
+const REACTION_PUSH_INTERVAL: Duration = Duration::from_secs(600);
 pub const NEW_ACCOUNT_AGE: Duration = Duration::from_secs(86_400);
 /// Accounts younger than this can't post links outside the group's allowlist.
 pub const LINK_MIN_ACCOUNT_AGE: Duration = Duration::from_secs(7 * 86_400);
@@ -512,6 +515,42 @@ impl PublicLimits {
     }
 
     /// New accounts: one post per 30 s across all public groups.
+    pub async fn check_reaction(&self, wallet: &str) -> Result<(), Limited> {
+        let hit = fail_open(
+            "reaction",
+            self.store
+                .hit(
+                    &format!("react:{wallet}"),
+                    REACTIONS_PER_WALLET.0,
+                    ms(REACTIONS_PER_WALLET.1),
+                    now_ms(),
+                )
+                .await,
+            Ok(()),
+        );
+        hit.map_err(|wait| Limited {
+            retry_after_secs: secs_ceil(wait),
+            code: "RATE_LIMITED",
+        })
+    }
+
+    /// True the first time `reactor` reacts to `message_id` within the push interval.
+    pub async fn take_reaction_push(&self, message_id: &str, reactor: &str) -> bool {
+        fail_open(
+            "reaction push",
+            self.store
+                .hit(
+                    &format!("reactpush:{message_id}:{reactor}"),
+                    1,
+                    ms(REACTION_PUSH_INTERVAL),
+                    now_ms(),
+                )
+                .await,
+            Ok(()),
+        )
+        .is_ok()
+    }
+
     pub async fn check_new_account(&self, wallet: &str) -> Result<(), Limited> {
         self.check_new_account_at(wallet, now_ms()).await
     }

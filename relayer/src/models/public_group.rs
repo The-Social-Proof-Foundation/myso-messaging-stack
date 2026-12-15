@@ -130,6 +130,29 @@ impl PublicAttachment {
     }
 }
 
+/// Reactors listed per emoji on a message; the count covers everyone.
+pub const REACTORS_SHOWN: usize = 20;
+/// Different emojis one member can put on one message.
+pub const MAX_EMOJIS_PER_REACTOR: i64 = 3;
+pub const MAX_EMOJI_BYTES: usize = 64;
+
+/// One emoji's reactions on a message: total count and the most recent reactors
+/// (the viewer first when they reacted).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublicReactionSummary {
+    pub emoji: String,
+    pub count: i64,
+    pub reactors: Vec<String>,
+}
+
+/// A single emoji (or emoji sequence): no letters, digits-only text, spaces or control characters.
+pub fn valid_reaction_emoji(emoji: &str) -> bool {
+    !emoji.is_empty()
+        && emoji.len() <= MAX_EMOJI_BYTES
+        && !emoji.chars().any(|c| c.is_whitespace() || c.is_control() || c.is_ascii_alphabetic())
+        && emoji.chars().any(|c| !c.is_ascii())
+}
+
 /// What a message carries (and signs) about each attachment.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PublicAttachmentRef {

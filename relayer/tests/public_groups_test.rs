@@ -732,6 +732,7 @@ async fn push_recipients_follow_each_members_notification_mode() {
         key_id: String::new(),
         deleted: false,
         hidden: false,
+        reactions: Vec::new(),
     };
     let mut targets = public_push_recipients(&state, &message, Some("0xparent"), false).await;
     targets.sort();

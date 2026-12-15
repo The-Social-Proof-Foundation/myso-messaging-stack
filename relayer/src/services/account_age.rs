@@ -31,9 +31,22 @@ struct ProfileAge {
     created_at: Option<i64>,
 }
 
+#[derive(Deserialize)]
+struct ProfileName {
+    username: Option<String>,
+    display_name: Option<String>,
+}
+
+/// Names are cached this long for reaction pushes.
+const NAME_TTL: Duration = Duration::from_secs(3600);
+const NAME_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+
 #[derive(Clone)]
 pub struct AccountAgeService {
     base_url: Option<String>,
+    /// Social server for profile names; set even when the age rules are off.
+    profiles_url: Option<String>,
+    names: Arc<RwLock<HashMap<String, (Option<String>, Instant)>>>,
     client: Client,
     /// Wallet → profile creation time (ms; `None` = no profile) and when it was fetched.
     cache: Arc<RwLock<HashMap<String, (Option<i64>, Instant)>>>,
@@ -41,11 +54,59 @@ pub struct AccountAgeService {
 
 impl AccountAgeService {
     pub fn from_config(config: &Config) -> Self {
-        Self::new(config.social_server_url.clone().filter(|_| config.account_age_rules_enabled))
+        let mut service =
+            Self::new(config.social_server_url.clone().filter(|_| config.account_age_rules_enabled));
+        service.profiles_url = config.social_server_url.clone();
+        service
+    }
+
+    /// "@handle", else the display name; None when unknown or the lookup fails.
+    pub async fn display_name(&self, wallet: &str) -> Option<String> {
+        let base = self.profiles_url.as_deref()?;
+        let wallet = wallet.to_ascii_lowercase();
+        if let Some((name, fetched)) = self
+            .names
+            .read()
+            .expect("profile name cache poisoned")
+            .get(&wallet)
+            .cloned()
+        {
+            if fetched.elapsed() < NAME_TTL {
+                return name;
+            }
+        }
+        let url = format!("{}/profiles/address/{wallet}", base.trim_end_matches('/'));
+        let response = self
+            .client
+            .get(&url)
+            .timeout(NAME_LOOKUP_TIMEOUT)
+            .send()
+            .await
+            .ok()?;
+        let name = if response.status().is_success() {
+            let profile: ProfileName = response.json().await.ok()?;
+            profile
+                .username
+                .filter(|u| !u.trim().is_empty())
+                .map(|u| format!("@{}", u.trim()))
+                .or_else(|| profile.display_name.filter(|d| !d.trim().is_empty()))
+        } else if response.status() == reqwest::StatusCode::NOT_FOUND {
+            None
+        } else {
+            return None;
+        };
+        let mut names = self.names.write().expect("profile name cache poisoned");
+        if names.len() >= CACHE_MAX {
+            names.retain(|_, (_, fetched)| fetched.elapsed() < NAME_TTL);
+        }
+        names.insert(wallet, (name.clone(), Instant::now()));
+        name
     }
 
     pub fn new(base_url: Option<String>) -> Self {
         Self {
+            profiles_url: base_url.clone(),
+            names: Arc::new(RwLock::new(HashMap::new())),
             base_url,
             client: Client::new(),
             cache: Arc::new(RwLock::new(HashMap::new())),

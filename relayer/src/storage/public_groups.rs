@@ -14,14 +14,15 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::auth::MembershipStoreType;
-use crate::models::public_group::REPORT_OPEN;
+use crate::models::public_group::{REACTORS_SHOWN, REPORT_OPEN};
 use crate::models::{
-    media_pieces, PublicAttachment, PublicMediaKind, PublicGroup, PublicMessage, PublicMessageSignature, PublicRemoval,
+    media_pieces, PublicAttachment, PublicMediaKind, PublicReactionSummary, PublicGroup, PublicMessage, PublicMessageSignature, PublicRemoval,
     PublicReport, PublicRestriction,
 };
 use crate::services::realtime::{
     PublicMessageNotifyEvent, MESSAGE_EVENTS_CHANNEL, PUBLIC_MESSAGE_CREATED_EVENT_TYPE,
-    PUBLIC_MESSAGE_DELETED_EVENT_TYPE, PUBLIC_MESSAGE_RESTORED_EVENT_TYPE,
+    PUBLIC_MESSAGE_DELETED_EVENT_TYPE, PUBLIC_MESSAGE_REACTED_EVENT_TYPE,
+    PUBLIC_MESSAGE_RESTORED_EVENT_TYPE,
 };
 
 use super::adapter::{StorageError, StorageResult};
@@ -150,6 +151,26 @@ pub trait PublicGroupStore: Send + Sync {
         group_id: &str,
         members: &[String],
     ) -> StorageResult<HashMap<String, DateTime<Utc>>>;
+
+    /// Adds or removes one reaction; false when it was already that way.
+    async fn set_reaction(
+        &self,
+        message: &PublicMessage,
+        reactor: &str,
+        emoji: &str,
+        add: bool,
+    ) -> StorageResult<bool>;
+
+    /// Different emojis `reactor` has on the message.
+    async fn count_reactions_by(&self, message_id: Uuid, reactor: &str) -> StorageResult<i64>;
+
+    /// Reactions per message, emojis in the order first used. `viewer` is listed first in each
+    /// emoji's reactors when they reacted with it.
+    async fn reaction_summaries(
+        &self,
+        message_ids: &[Uuid],
+        viewer: Option<&str>,
+    ) -> StorageResult<HashMap<Uuid, Vec<PublicReactionSummary>>>;
 }
 
 // === In-memory ===
@@ -166,6 +187,8 @@ struct MemoryState {
     restrictions: HashMap<String, PublicRestriction>,
     removals: Vec<(PublicRemoval, bool)>,
     member_joins: HashMap<(String, String), DateTime<Utc>>,
+    /// Per message: (reactor, emoji, when), oldest first.
+    reactions: HashMap<Uuid, Vec<(String, String, DateTime<Utc>)>>,
 }
 
 /// In-memory store for local dev and tests (paired with `MEMBERSHIP_STORE_TYPE=memory`).
@@ -525,6 +548,79 @@ impl PublicGroupStore for InMemoryPublicGroupStore {
                     .map(|at| (key, *at))
             })
             .collect())
+    }
+
+    async fn set_reaction(
+        &self,
+        message: &PublicMessage,
+        reactor: &str,
+        emoji: &str,
+        add: bool,
+    ) -> StorageResult<bool> {
+        let mut state = self.state.write().map_err(poisoned)?;
+        let reactor = reactor.to_ascii_lowercase();
+        let list = state.reactions.entry(message.id).or_default();
+        let existing = list.iter().position(|(r, e, _)| *r == reactor && e == emoji);
+        match (add, existing) {
+            (true, None) => {
+                list.push((reactor, emoji.to_string(), Utc::now()));
+                Ok(true)
+            }
+            (false, Some(index)) => {
+                list.remove(index);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn count_reactions_by(&self, message_id: Uuid, reactor: &str) -> StorageResult<i64> {
+        let state = self.state.read().map_err(poisoned)?;
+        let reactor = reactor.to_ascii_lowercase();
+        Ok(state
+            .reactions
+            .get(&message_id)
+            .map(|list| list.iter().filter(|(r, _, _)| *r == reactor).count() as i64)
+            .unwrap_or(0))
+    }
+
+    async fn reaction_summaries(
+        &self,
+        message_ids: &[Uuid],
+        viewer: Option<&str>,
+    ) -> StorageResult<HashMap<Uuid, Vec<PublicReactionSummary>>> {
+        let state = self.state.read().map_err(poisoned)?;
+        let viewer = viewer.map(str::to_ascii_lowercase);
+        let mut out = HashMap::new();
+        for id in message_ids {
+            let Some(list) = state.reactions.get(id).filter(|l| !l.is_empty()) else {
+                continue;
+            };
+            let mut summaries: Vec<PublicReactionSummary> = Vec::new();
+            for (_, emoji, _) in list {
+                if summaries.iter().any(|s| s.emoji == *emoji) {
+                    continue;
+                }
+                let mut reactors: Vec<&(String, String, DateTime<Utc>)> =
+                    list.iter().filter(|(_, e, _)| e == emoji).collect();
+                reactors.sort_by(|a, b| {
+                    let a_viewer = viewer.as_deref() == Some(a.0.as_str());
+                    let b_viewer = viewer.as_deref() == Some(b.0.as_str());
+                    b_viewer.cmp(&a_viewer).then(b.2.cmp(&a.2))
+                });
+                summaries.push(PublicReactionSummary {
+                    emoji: emoji.clone(),
+                    count: reactors.len() as i64,
+                    reactors: reactors
+                        .iter()
+                        .take(REACTORS_SHOWN)
+                        .map(|(r, _, _)| r.clone())
+                        .collect(),
+                });
+            }
+            out.insert(*id, summaries);
+        }
+        Ok(out)
     }
 }
 
@@ -1213,6 +1309,88 @@ impl PublicGroupStore for PostgresPublicGroupStore {
         .map_err(|e| StorageError::OperationFailed(e.to_string()))?;
         Ok(rows.into_iter().collect())
     }
+
+    async fn set_reaction(
+        &self,
+        message: &PublicMessage,
+        reactor: &str,
+        emoji: &str,
+        add: bool,
+    ) -> StorageResult<bool> {
+        let reactor = reactor.to_ascii_lowercase();
+        let result = if add {
+            sqlx::query(
+                "INSERT INTO public_message_reactions (message_id, group_id, reactor, emoji) \
+                 VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+            )
+            .bind(message.id)
+            .bind(message.group_id.to_ascii_lowercase())
+            .bind(&reactor)
+            .bind(emoji)
+            .execute(&self.pool)
+            .await
+        } else {
+            sqlx::query(
+                "DELETE FROM public_message_reactions \
+                 WHERE message_id = $1 AND reactor = $2 AND emoji = $3",
+            )
+            .bind(message.id)
+            .bind(&reactor)
+            .bind(emoji)
+            .execute(&self.pool)
+            .await
+        }
+        .map_err(|e| StorageError::OperationFailed(e.to_string()))?;
+        let changed = result.rows_affected() > 0;
+        if changed {
+            self.notify(PUBLIC_MESSAGE_REACTED_EVENT_TYPE, message).await;
+        }
+        Ok(changed)
+    }
+
+    async fn count_reactions_by(&self, message_id: Uuid, reactor: &str) -> StorageResult<i64> {
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*)::bigint FROM public_message_reactions \
+             WHERE message_id = $1 AND reactor = $2",
+        )
+        .bind(message_id)
+        .bind(reactor.to_ascii_lowercase())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| StorageError::OperationFailed(e.to_string()))?;
+        Ok(count)
+    }
+
+    async fn reaction_summaries(
+        &self,
+        message_ids: &[Uuid],
+        viewer: Option<&str>,
+    ) -> StorageResult<HashMap<Uuid, Vec<PublicReactionSummary>>> {
+        if message_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows: Vec<(Uuid, String, i64, Vec<String>)> = sqlx::query_as(
+            "SELECT message_id, emoji, COUNT(*)::bigint, \
+                    (ARRAY_AGG(reactor ORDER BY COALESCE(reactor = $2, false) DESC, created_at DESC))[1:$3] \
+             FROM public_message_reactions WHERE message_id = ANY($1) \
+             GROUP BY message_id, emoji ORDER BY message_id, MIN(created_at)",
+        )
+        .bind(message_ids)
+        .bind(viewer.map(str::to_ascii_lowercase))
+        .bind(REACTORS_SHOWN as i32)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StorageError::OperationFailed(e.to_string()))?;
+        let mut out: HashMap<Uuid, Vec<PublicReactionSummary>> = HashMap::new();
+        for (message_id, emoji, count, reactors) in rows {
+            out.entry(message_id).or_default().push(PublicReactionSummary {
+                emoji,
+                count,
+                reactors,
+            });
+        }
+        Ok(out)
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -1523,5 +1701,45 @@ mod tests {
 
         let older = store.list_media_messages("0xg", &[], Some(gif.seq), 10).await.unwrap();
         assert_eq!(older.iter().map(|m| m.id).collect::<Vec<_>>(), vec![photo.id]);
+    }
+
+    #[tokio::test]
+    async fn in_memory_reactions_toggle_and_summarize() {
+        let store = InMemoryPublicGroupStore::new();
+        let group = PublicGroup::new("0xg".into(), "u".into(), "0xa".into(), "G".into(), Utc::now());
+        store.upsert_group(&group).await.unwrap();
+        let msg = store.insert_message(message("0xg", "1"), signature()).await.unwrap().message;
+
+        assert!(store.set_reaction(&msg, "0xB", "\u{2764}\u{fe0f}", true).await.unwrap());
+        assert!(!store.set_reaction(&msg, "0xb", "\u{2764}\u{fe0f}", true).await.unwrap());
+        assert!(store.set_reaction(&msg, "0xc", "\u{2764}\u{fe0f}", true).await.unwrap());
+        assert!(store.set_reaction(&msg, "0xb", "\u{1f525}", true).await.unwrap());
+        assert_eq!(store.count_reactions_by(msg.id, "0xB").await.unwrap(), 2);
+
+        let summaries = store.reaction_summaries(&[msg.id], Some("0xb")).await.unwrap();
+        let list = &summaries[&msg.id];
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].emoji, "\u{2764}\u{fe0f}");
+        assert_eq!(list[0].count, 2);
+        assert_eq!(list[0].reactors.first().map(String::as_str), Some("0xb"));
+        assert_eq!(list[1].count, 1);
+
+        assert!(store.set_reaction(&msg, "0xb", "\u{1f525}", false).await.unwrap());
+        assert!(!store.set_reaction(&msg, "0xb", "\u{1f525}", false).await.unwrap());
+        let summaries = store.reaction_summaries(&[msg.id], None).await.unwrap();
+        assert_eq!(summaries[&msg.id].len(), 1);
+    }
+
+    #[test]
+    fn reaction_emoji_validation() {
+        use crate::models::valid_reaction_emoji;
+        assert!(valid_reaction_emoji("\u{1f44d}"));
+        assert!(valid_reaction_emoji("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"));
+        assert!(valid_reaction_emoji("1\u{fe0f}\u{20e3}"));
+        assert!(!valid_reaction_emoji(""));
+        assert!(!valid_reaction_emoji("hi"));
+        assert!(!valid_reaction_emoji("\u{1f44d} \u{1f44d}"));
+        assert!(!valid_reaction_emoji("123"));
+        assert!(!valid_reaction_emoji(&"\u{1f44d}".repeat(20)));
     }
 }

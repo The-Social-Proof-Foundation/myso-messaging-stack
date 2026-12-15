@@ -14,7 +14,7 @@ use super::{
     MESSAGE_CREATED_EVENT_TYPE, MESSAGE_DELETED_EVENT_TYPE, MESSAGE_EDITED_EVENT_TYPE,
     MESSAGE_EVENTS_CHANNEL, PRESENCE_CHANGED_SIGNAL_TYPE, READ_STATE_UPDATED_EVENT_TYPE,
     PublicFrame, PUBLIC_MESSAGE_CREATED_EVENT_TYPE, PUBLIC_MESSAGE_DELETED_EVENT_TYPE,
-    PUBLIC_MESSAGE_RESTORED_EVENT_TYPE,
+    PUBLIC_MESSAGE_REACTED_EVENT_TYPE, PUBLIC_MESSAGE_RESTORED_EVENT_TYPE,
     RECEIPT_UPDATED_EVENT_TYPE, TYPING_START_EVENT_TYPE,
     TYPING_STOP_EVENT_TYPE, WORKFLOW_ITEM_CREATED_EVENT_TYPE, WORKFLOW_ITEM_UPDATED_EVENT_TYPE,
 };
@@ -132,7 +132,8 @@ impl PgListenerService {
                 Some(
                     PUBLIC_MESSAGE_CREATED_EVENT_TYPE
                     | PUBLIC_MESSAGE_DELETED_EVENT_TYPE
-                    | PUBLIC_MESSAGE_RESTORED_EVENT_TYPE,
+                    | PUBLIC_MESSAGE_RESTORED_EVENT_TYPE
+                    | PUBLIC_MESSAGE_REACTED_EVENT_TYPE,
                 ) => {
                     let event: PublicMessageNotifyEvent = match serde_json::from_str(payload) {
                         Ok(event) => event,
@@ -153,11 +154,24 @@ impl PgListenerService {
                                     message.created_at,
                                 );
                             }
-                            self.hub.publish_public_message(
-                                &event.group_id,
-                                frame,
-                                PublicMessageResponse::from(message),
-                            );
+                            let mut wire = PublicMessageResponse::from(message);
+                            if frame == PublicFrame::Reacted {
+                                match self
+                                    .public_groups
+                                    .store()
+                                    .reaction_summaries(&[wire.id], None)
+                                    .await
+                                {
+                                    Ok(mut found) => {
+                                        wire.reactions = found.remove(&wire.id).unwrap_or_default();
+                                    }
+                                    Err(err) => {
+                                        warn!("failed to load public reactions for fan-out: {err}");
+                                        continue;
+                                    }
+                                }
+                            }
+                            self.hub.publish_public_message(&event.group_id, frame, wire);
                         }
                         Ok(None) => warn!("public message {} not found for fan-out", event.message_id),
                         Err(err) => warn!("failed to load public message for fan-out: {err}"),

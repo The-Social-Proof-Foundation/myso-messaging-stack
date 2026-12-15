@@ -502,6 +502,7 @@ pub fn build_router(app_state: AppState, auth_state: AuthState, config: &Config)
                 post(public_groups::delete_public_message),
             )
             .route("/v1/public-messages/report", post(public_groups::report_public))
+            .route("/v1/public-messages/react", post(public_groups::react_public_message))
             .route(
                 "/v1/public-attachments",
                 post(public_groups::upload_public_attachment).layer(

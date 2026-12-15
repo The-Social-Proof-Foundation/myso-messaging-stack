@@ -28,10 +28,11 @@ use crate::auth::schemes::SignatureScheme;
 use crate::auth::signature::verify_signature;
 use crate::auth::{AuthContext, MessagingPermission};
 use crate::models::public_group::{
-    POSTING_ADMINS_ONLY, RESTRICTION_BANNED, RESTRICTION_MUTED,
+    MAX_EMOJIS_PER_REACTOR, POSTING_ADMINS_ONLY, RESTRICTION_BANNED, RESTRICTION_MUTED,
 };
 use crate::models::{
-    PublicAttachment, PublicAttachmentRef, PublicGroup, PublicMessage, PublicMessageSignature,
+    valid_reaction_emoji, PublicAttachment, PublicAttachmentRef, PublicGroup, PublicMessage,
+    PublicMessageSignature, PublicReactionSummary,
 };
 use crate::services::public_groups::DiscoverySort;
 use crate::services::account_age::AccountAge;
@@ -207,6 +208,9 @@ pub struct PublicMessageResponse {
     pub deleted: bool,
     /// Hidden pending review after member reports; content is withheld like a deletion.
     pub hidden: bool,
+    /// Filled by history (with the viewer first among reactors) and reaction frames.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<PublicReactionSummary>,
 }
 
 impl From<PublicMessage> for PublicMessageResponse {
@@ -231,6 +235,7 @@ impl From<PublicMessage> for PublicMessageResponse {
             key_id: hex::encode(m.key_id),
             deleted,
             hidden,
+            reactions: Vec::new(),
         }
     }
 }
@@ -789,6 +794,202 @@ pub async fn run_public_digests(state: AppState) {
 pub const PUBLIC_DIGEST_PUSH_KIND: &str = "public_digest";
 const DIGEST_TICK: Duration = Duration::from_secs(5);
 pub const PUBLIC_PUSH_KIND: &str = "public";
+
+pub const PUBLIC_REACTION_PUSH_KIND: &str = "public_reaction";
+/// Characters of the reacted-to message quoted in the author's push.
+const REACTION_PUSH_QUOTE_CHARS: usize = 80;
+
+#[derive(Debug, Deserialize)]
+pub struct ReactPublicMessageRequest {
+    pub message_id: Uuid,
+    pub emoji: String,
+    pub add: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReactPublicMessageResponse {
+    pub message_id: Uuid,
+    pub reactions: Vec<PublicReactionSummary>,
+}
+
+/// POST /v1/public-messages/react — members add or remove an emoji on a visible message.
+/// Only the message's author is pushed, and at most once per reactor and message in ten minutes.
+pub async fn react_public_message(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<ReactPublicMessageRequest>,
+) -> Result<Json<ReactPublicMessageResponse>, ApiError> {
+    let group_id = group_of(&auth);
+    let reactor = auth.sender_address.to_ascii_lowercase();
+    let group = state
+        .public_groups
+        .get(&group_id)
+        .ok_or_else(|| ApiError::NotFound(format!("Public group not found: {group_id}")))?;
+    if group.is_taken_down() {
+        return Err(group_removed());
+    }
+    check_restriction(&state, &reactor).await?;
+    if !state
+        .membership_store
+        .has_permission(&group_id, &reactor, MessagingPermission::MessagingSender)
+    {
+        return Err(ApiError::ForbiddenWithCode {
+            code: "NOT_ALLOWED_TO_REACT",
+            message: "Join the group to react (muted and banned members can't react)".into(),
+        });
+    }
+    let emoji = req.emoji.trim();
+    if !valid_reaction_emoji(emoji) {
+        return Err(ApiError::BadRequest("emoji must be a single emoji".into()));
+    }
+    let store = state.public_groups.store();
+    let message = store
+        .get_message(req.message_id)
+        .await?
+        .filter(|m| m.group_id.eq_ignore_ascii_case(&group_id))
+        .filter(|m| m.deleted_at.is_none() && m.hidden_at.is_none())
+        .ok_or_else(|| ApiError::NotFound(format!("Message not found: {}", req.message_id)))?;
+    state
+        .public_limits
+        .check_reaction(&reactor)
+        .await
+        .map_err(limited)?;
+    if req.add && store.count_reactions_by(message.id, &reactor).await? >= MAX_EMOJIS_PER_REACTOR {
+        let mine = store.reaction_summaries(&[message.id], Some(&reactor)).await?;
+        let already = mine.get(&message.id).is_some_and(|list| {
+            list.iter()
+                .any(|s| s.emoji == emoji && s.reactors.first() == Some(&reactor))
+        });
+        if !already {
+            return Err(ApiError::ForbiddenWithCode {
+                code: "TOO_MANY_REACTIONS",
+                message: format!("You can add up to {MAX_EMOJIS_PER_REACTOR} reactions to a message"),
+            });
+        }
+    }
+    let changed = store.set_reaction(&message, &reactor, emoji, req.add).await?;
+    let reactions = store
+        .reaction_summaries(&[message.id], Some(&reactor))
+        .await?
+        .remove(&message.id)
+        .unwrap_or_default();
+    if changed && state.realtime_enabled && state.inline_realtime_publish {
+        let mut wire = PublicMessageResponse::from(message.clone());
+        wire.reactions = store
+            .reaction_summaries(&[message.id], None)
+            .await?
+            .remove(&message.id)
+            .unwrap_or_default();
+        state
+            .realtime_hub
+            .publish_public_message(&group_id, PublicFrame::Reacted, wire);
+    }
+    if changed && req.add && !message.sender.eq_ignore_ascii_case(&reactor) {
+        spawn_reaction_push(&state, message, reactor, emoji.to_string(), group.name.clone());
+    }
+    Ok(Json(ReactPublicMessageResponse {
+        message_id: req.message_id,
+        reactions,
+    }))
+}
+
+fn reaction_quote(message: &PublicMessage) -> String {
+    let text = message.text.trim();
+    if text.is_empty() || crate::models::gif_url_in(text).is_some() {
+        return match message.attachments.first().map(|a| a.mime_type.as_str()) {
+            Some(m) if m.starts_with("video/") => "a video".into(),
+            Some(_) => "a photo".into(),
+            None if !text.is_empty() => "a GIF".into(),
+            None => "your message".into(),
+        };
+    }
+    let mut quote: String = text.chars().take(REACTION_PUSH_QUOTE_CHARS).collect();
+    if text.chars().count() > REACTION_PUSH_QUOTE_CHARS {
+        quote.push('…');
+    }
+    format!("\u{201C}{quote}\u{201D}")
+}
+
+fn spawn_reaction_push(
+    state: &AppState,
+    message: PublicMessage,
+    reactor: String,
+    emoji: String,
+    group_name: String,
+) {
+    if !state.push_service.is_enabled() {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let author = message.sender.to_ascii_lowercase();
+        if !state
+            .membership_store
+            .has_permission(&message.group_id, &author, MessagingPermission::MessagingReader)
+        {
+            return;
+        }
+        match state
+            .storage
+            .list_notification_modes(&message.group_id, std::slice::from_ref(&author))
+            .await
+        {
+            Ok(modes) if modes.get(&author).map(String::as_str) == Some("none") => return,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("reaction push: notification mode for {author}: {e}");
+                return;
+            }
+        }
+        if !state
+            .public_limits
+            .take_reaction_push(&message.id.to_string(), &reactor)
+            .await
+        {
+            return;
+        }
+        let name = state
+            .account_age
+            .display_name(&reactor)
+            .await
+            .unwrap_or_else(|| "Someone".into());
+        let quote = reaction_quote(&message);
+        let body = if quote == "your message" {
+            format!("{name} reacted {emoji} to your message")
+        } else if quote.starts_with('\u{201C}') {
+            format!("{name} reacted {emoji} to {quote}")
+        } else {
+            format!("{name} reacted {emoji} to your {}", quote.trim_start_matches("a "))
+        };
+        let wire = serde_json::json!({
+            "group_id": message.group_id,
+            "group_name": group_name,
+            "message_id": message.id,
+            "reactor": reactor,
+            "emoji": emoji,
+            "text": body,
+        });
+        let attribution = crate::models::MessageAttribution::human_message();
+        state
+            .push_service
+            .push_to_recipients(
+                &state.storage,
+                &state.notification_push,
+                state.push_service.visible_alerts(),
+                &crate::services::push::PushMessage {
+                    group_id: &message.group_id,
+                    message_id: Uuid::new_v4(),
+                    sender: &reactor,
+                    attribution: &attribution,
+                    message_kind: PUBLIC_REACTION_PUSH_KIND,
+                    message_wire: Some(&wire),
+                },
+                vec![author],
+                1,
+            )
+            .await;
+    });
+}
 
 #[derive(Debug, Deserialize)]
 pub struct DeletePublicMessageRequest {
@@ -1640,6 +1841,8 @@ pub struct HistoryQuery {
     pub before_order: Option<i64>,
     pub after_order: Option<i64>,
     pub limit: Option<i64>,
+    /// Wallet listed first among each emoji's reactors when it reacted, so it can see its own.
+    pub viewer: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1677,10 +1880,30 @@ pub async fn get_public_messages(
             rows.remove(0);
         }
     }
-    Ok(cached(HistoryResponse {
-        messages: rows.into_iter().map(Into::into).collect(),
-        has_more,
-    }))
+    let ids: Vec<Uuid> = rows
+        .iter()
+        .filter(|m| m.deleted_at.is_none() && m.hidden_at.is_none())
+        .map(|m| m.id)
+        .collect();
+    let viewer = q
+        .viewer
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| v.starts_with("0x") && v.len() <= 66);
+    let mut reactions = state
+        .public_groups
+        .store()
+        .reaction_summaries(&ids, viewer)
+        .await?;
+    let messages = rows
+        .into_iter()
+        .map(|m| {
+            let mut wire = PublicMessageResponse::from(m);
+            wire.reactions = reactions.remove(&wire.id).unwrap_or_default();
+            wire
+        })
+        .collect();
+    Ok(cached(HistoryResponse { messages, has_more }))
 }
 
 #[derive(Debug, Deserialize)]
