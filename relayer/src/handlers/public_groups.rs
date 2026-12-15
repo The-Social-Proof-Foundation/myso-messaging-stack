@@ -691,6 +691,54 @@ async fn push_recipients(
     targets.into_iter().filter(|w| is_member(w)).collect()
 }
 
+/// Wallets `viewer` blocked, left out of what that viewer is shown. Fails open (nothing hidden)
+/// when the social server can't be read.
+async fn viewer_blocked(state: &AppState, viewer: Option<&str>) -> Vec<String> {
+    let Some(viewer) = viewer else { return Vec::new() };
+    match state.block_check.blocked_by(viewer).await {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::warn!("public groups: blocked list for {viewer} unavailable: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// Most recipients one push checks against the block list; past it (only very large
+/// announcements) the push goes out unfiltered rather than making thousands of lookups.
+const PUSH_BLOCK_CHECK_MAX: usize = 500;
+/// Block lookups in flight at once for one push.
+const PUSH_BLOCK_CHECK_CONCURRENCY: usize = 16;
+
+/// Drops recipients who blocked `sender` or whom `sender` blocked. Fails open: a lookup error
+/// keeps the recipient, so a block-service outage never silences a group.
+async fn drop_blocked_recipients(state: &AppState, sender: &str, recipients: Vec<String>) -> Vec<String> {
+    use futures_util::stream::{self, StreamExt};
+    if !state.block_check.is_enabled() || recipients.is_empty() || recipients.len() > PUSH_BLOCK_CHECK_MAX {
+        return recipients;
+    }
+    let sender = sender.to_ascii_lowercase();
+    stream::iter(recipients)
+        .map(|recipient| {
+            let state = state.clone();
+            let sender = sender.clone();
+            async move {
+                match state.block_check.check_either_blocked(&sender, &recipient).await {
+                    Ok(true) => None,
+                    Ok(false) => Some(recipient),
+                    Err(e) => {
+                        tracing::warn!("public push: block check {sender}/{recipient} failed: {e}");
+                        Some(recipient)
+                    }
+                }
+            }
+        })
+        .buffer_unordered(PUSH_BLOCK_CHECK_CONCURRENCY)
+        .filter_map(|kept| async move { kept })
+        .collect()
+        .await
+}
+
 fn spawn_public_push(
     state: &AppState,
     message: PublicMessageResponse,
@@ -719,6 +767,7 @@ fn spawn_public_push(
             }
             _ => recipients,
         };
+        let recipients = drop_blocked_recipients(&state, &message.sender, recipients).await;
         if recipients.is_empty() {
             return;
         }
@@ -855,7 +904,7 @@ pub async fn react_public_message(
         .await
         .map_err(limited)?;
     if req.add && store.count_reactions_by(message.id, &reactor).await? >= MAX_EMOJIS_PER_REACTOR {
-        let mine = store.reaction_summaries(&[message.id], Some(&reactor)).await?;
+        let mine = store.reaction_summaries(&[message.id], Some(&reactor), &[]).await?;
         let already = mine.get(&message.id).is_some_and(|list| {
             list.iter()
                 .any(|s| s.emoji == emoji && s.reactors.first() == Some(&reactor))
@@ -868,15 +917,16 @@ pub async fn react_public_message(
         }
     }
     let changed = store.set_reaction(&message, &reactor, emoji, req.add).await?;
+    let hidden = viewer_blocked(&state, Some(&reactor)).await;
     let reactions = store
-        .reaction_summaries(&[message.id], Some(&reactor))
+        .reaction_summaries(&[message.id], Some(&reactor), &hidden)
         .await?
         .remove(&message.id)
         .unwrap_or_default();
     if changed && state.realtime_enabled && state.inline_realtime_publish {
         let mut wire = PublicMessageResponse::from(message.clone());
         wire.reactions = store
-            .reaction_summaries(&[message.id], None)
+            .reaction_summaries(&[message.id], None, &[])
             .await?
             .remove(&message.id)
             .unwrap_or_default();
@@ -940,6 +990,12 @@ fn spawn_reaction_push(
                 tracing::warn!("reaction push: notification mode for {author}: {e}");
                 return;
             }
+        }
+        if drop_blocked_recipients(&state, &reactor, vec![author.clone()])
+            .await
+            .is_empty()
+        {
+            return;
         }
         if !state
             .public_limits
@@ -1890,10 +1946,11 @@ pub async fn get_public_messages(
         .as_deref()
         .map(str::trim)
         .filter(|v| v.starts_with("0x") && v.len() <= 66);
+    let hidden = viewer_blocked(&state, viewer).await;
     let mut reactions = state
         .public_groups
         .store()
-        .reaction_summaries(&ids, viewer)
+        .reaction_summaries(&ids, viewer, &hidden)
         .await?;
     let messages = rows
         .into_iter()
@@ -2175,6 +2232,7 @@ pub async fn get_public_addressed_count(
     let group = visible_group(&state, &group_id)?;
     let address = normalize_address(&address)
         .ok_or_else(|| ApiError::BadRequest("address must be 0x + up to 64 hex".into()))?;
+    let hidden = viewer_blocked(&state, Some(&address)).await;
     let count = state
         .public_groups
         .store()
@@ -2183,6 +2241,7 @@ pub async fn get_public_addressed_count(
             &address,
             q.after_order.unwrap_or(0),
             ADDRESSED_COUNT_CAP,
+            &hidden,
         )
         .await?;
     Ok(Json(serde_json::json!({ "group_id": group.group_id, "count": count })))
@@ -2488,6 +2547,52 @@ async fn run_public_socket(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pushes_skip_recipients_with_a_block_and_fail_open() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/blocklist/check/either/0xaaa/0xsender"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "blocked": true })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/blocklist/check/either/0xbbb/0xsender"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "blocked": false })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/blocklist/check/either/0xccc/0xsender"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let config = crate::config::Config {
+            social_server_url: Some(server.uri()),
+            block_check_enabled: true,
+            ..crate::config::Config::default()
+        };
+        let (sync_tx, _rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let state = AppState::new_for_tests(
+            crate::storage::create_storage(crate::storage::StorageType::InMemory),
+            sync_tx,
+            std::sync::Arc::new(crate::auth::InMemoryMembershipStore::new()),
+            crate::services::block_check::BlockCheckService::from_config(&config),
+            crate::services::push::PushService::from_config(&config),
+        );
+
+        let mut kept = drop_blocked_recipients(
+            &state,
+            "0xSENDER",
+            vec!["0xaaa".into(), "0xbbb".into(), "0xccc".into()],
+        )
+        .await;
+        kept.sort();
+        assert_eq!(kept, vec!["0xbbb".to_string(), "0xccc".to_string()]);
+    }
 
     fn request(text: &str) -> CreatePublicMessageRequest {
         CreatePublicMessageRequest {

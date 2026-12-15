@@ -86,6 +86,7 @@ pub trait PublicGroupStore: Send + Sync {
         wallet: &str,
         after_seq: i64,
         cap: i64,
+        exclude_senders: &[String],
     ) -> StorageResult<i64>;
 
     /// Soft-deletes a message. Returns the updated row, or `None` if it doesn't exist.
@@ -170,6 +171,7 @@ pub trait PublicGroupStore: Send + Sync {
         &self,
         message_ids: &[Uuid],
         viewer: Option<&str>,
+        exclude_reactors: &[String],
     ) -> StorageResult<HashMap<Uuid, Vec<PublicReactionSummary>>>;
 }
 
@@ -348,6 +350,7 @@ impl PublicGroupStore for InMemoryPublicGroupStore {
         wallet: &str,
         after_seq: i64,
         cap: i64,
+        exclude_senders: &[String],
     ) -> StorageResult<i64> {
         let state = self.state.read().map_err(poisoned)?;
         let Some(ids) = state.by_group.get(group_id) else {
@@ -362,7 +365,7 @@ impl PublicGroupStore for InMemoryPublicGroupStore {
             .iter()
             .map(|id| &state.messages[id])
             .filter(|m| m.seq > after_seq && m.deleted_at.is_none() && m.hidden_at.is_none())
-            .filter(|m| m.sender != wallet)
+            .filter(|m| m.sender != wallet && !exclude_senders.contains(&m.sender))
             .filter(|m| m.mentions.iter().any(|w| w == wallet) || replies_to_wallet(m))
             .take(cap.max(0) as usize)
             .count();
@@ -588,6 +591,7 @@ impl PublicGroupStore for InMemoryPublicGroupStore {
         &self,
         message_ids: &[Uuid],
         viewer: Option<&str>,
+        exclude_reactors: &[String],
     ) -> StorageResult<HashMap<Uuid, Vec<PublicReactionSummary>>> {
         let state = self.state.read().map_err(poisoned)?;
         let viewer = viewer.map(str::to_ascii_lowercase);
@@ -601,8 +605,13 @@ impl PublicGroupStore for InMemoryPublicGroupStore {
                 if summaries.iter().any(|s| s.emoji == *emoji) {
                     continue;
                 }
-                let mut reactors: Vec<&(String, String, DateTime<Utc>)> =
-                    list.iter().filter(|(_, e, _)| e == emoji).collect();
+                let mut reactors: Vec<&(String, String, DateTime<Utc>)> = list
+                    .iter()
+                    .filter(|(r, e, _)| e == emoji && !exclude_reactors.contains(r))
+                    .collect();
+                if reactors.is_empty() {
+                    continue;
+                }
                 reactors.sort_by(|a, b| {
                     let a_viewer = viewer.as_deref() == Some(a.0.as_str());
                     let b_viewer = viewer.as_deref() == Some(b.0.as_str());
@@ -1005,11 +1014,13 @@ impl PublicGroupStore for PostgresPublicGroupStore {
         wallet: &str,
         after_seq: i64,
         cap: i64,
+        exclude_senders: &[String],
     ) -> StorageResult<i64> {
         sqlx::query_scalar(
             "SELECT COUNT(*) FROM ( \
                SELECT 1 FROM public_messages m \
                WHERE m.group_id = $1 AND m.seq > $3 AND m.sender <> $2 \
+                 AND NOT (m.sender = ANY($5)) \
                  AND m.deleted_at IS NULL AND m.hidden_at IS NULL \
                  AND (m.mentions ? $2 OR EXISTS ( \
                    SELECT 1 FROM public_messages p WHERE p.id = m.reply_to AND p.sender = $2)) \
@@ -1019,6 +1030,7 @@ impl PublicGroupStore for PostgresPublicGroupStore {
         .bind(wallet)
         .bind(after_seq)
         .bind(cap)
+        .bind(exclude_senders)
         .fetch_one(&self.pool)
         .await
         .map_err(op_failed)
@@ -1365,6 +1377,7 @@ impl PublicGroupStore for PostgresPublicGroupStore {
         &self,
         message_ids: &[Uuid],
         viewer: Option<&str>,
+        exclude_reactors: &[String],
     ) -> StorageResult<HashMap<Uuid, Vec<PublicReactionSummary>>> {
         if message_ids.is_empty() {
             return Ok(HashMap::new());
@@ -1372,12 +1385,13 @@ impl PublicGroupStore for PostgresPublicGroupStore {
         let rows: Vec<(Uuid, String, i64, Vec<String>)> = sqlx::query_as(
             "SELECT message_id, emoji, COUNT(*)::bigint, \
                     (ARRAY_AGG(reactor ORDER BY COALESCE(reactor = $2, false) DESC, created_at DESC))[1:$3] \
-             FROM public_message_reactions WHERE message_id = ANY($1) \
+             FROM public_message_reactions WHERE message_id = ANY($1) AND NOT (reactor = ANY($4)) \
              GROUP BY message_id, emoji ORDER BY message_id, MIN(created_at)",
         )
         .bind(message_ids)
         .bind(viewer.map(str::to_ascii_lowercase))
         .bind(REACTORS_SHOWN as i32)
+        .bind(exclude_reactors)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| StorageError::OperationFailed(e.to_string()))?;
@@ -1716,7 +1730,7 @@ mod tests {
         assert!(store.set_reaction(&msg, "0xb", "\u{1f525}", true).await.unwrap());
         assert_eq!(store.count_reactions_by(msg.id, "0xB").await.unwrap(), 2);
 
-        let summaries = store.reaction_summaries(&[msg.id], Some("0xb")).await.unwrap();
+        let summaries = store.reaction_summaries(&[msg.id], Some("0xb"), &[]).await.unwrap();
         let list = &summaries[&msg.id];
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].emoji, "\u{2764}\u{fe0f}");
@@ -1726,8 +1740,35 @@ mod tests {
 
         assert!(store.set_reaction(&msg, "0xb", "\u{1f525}", false).await.unwrap());
         assert!(!store.set_reaction(&msg, "0xb", "\u{1f525}", false).await.unwrap());
-        let summaries = store.reaction_summaries(&[msg.id], None).await.unwrap();
+        let summaries = store.reaction_summaries(&[msg.id], None, &[]).await.unwrap();
         assert_eq!(summaries[&msg.id].len(), 1);
+    }
+
+    #[tokio::test]
+    async fn in_memory_excludes_blocked_senders_and_reactors() {
+        let store = InMemoryPublicGroupStore::new();
+        let group = PublicGroup::new("0xg".into(), "u".into(), "0xa".into(), "G".into(), Utc::now());
+        store.upsert_group(&group).await.unwrap();
+        for (nonce, sender) in [("1", "0xspam"), ("2", "0xfriend")] {
+            let mut m = message("0xg", nonce);
+            m.sender = sender.into();
+            m.mentions = vec!["0xme".into()];
+            store.insert_message(m, signature()).await.unwrap();
+        }
+        let blocked = vec!["0xspam".to_string()];
+        assert_eq!(store.count_addressed_after("0xg", "0xme", 0, 100, &[]).await.unwrap(), 2);
+        assert_eq!(store.count_addressed_after("0xg", "0xme", 0, 100, &blocked).await.unwrap(), 1);
+
+        let msg = store.insert_message(message("0xg", "3"), signature()).await.unwrap().message;
+        store.set_reaction(&msg, "0xspam", "\u{1f525}", true).await.unwrap();
+        store.set_reaction(&msg, "0xspam", "\u{2764}\u{fe0f}", true).await.unwrap();
+        store.set_reaction(&msg, "0xfriend", "\u{2764}\u{fe0f}", true).await.unwrap();
+        let summaries = store.reaction_summaries(&[msg.id], None, &blocked).await.unwrap();
+        let list = &summaries[&msg.id];
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].emoji, "\u{2764}\u{fe0f}");
+        assert_eq!(list[0].count, 1);
+        assert_eq!(list[0].reactors, vec!["0xfriend".to_string()]);
     }
 
     #[test]

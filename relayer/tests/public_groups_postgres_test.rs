@@ -361,10 +361,23 @@ async fn addressed_count_covers_mentions_and_replies() {
         .message;
     store.set_message_hidden(hidden.id, true).await.unwrap();
 
-    assert_eq!(store.count_addressed_after(&group, "0xbob", 0, 100).await.unwrap(), 2);
-    assert_eq!(store.count_addressed_after(&group, "0xbob", 2, 100).await.unwrap(), 1);
-    assert_eq!(store.count_addressed_after(&group, "0xbob", 0, 1).await.unwrap(), 1);
-    assert_eq!(store.count_addressed_after(&group, "0xalice", 0, 100).await.unwrap(), 0);
+    assert_eq!(store.count_addressed_after(&group, "0xbob", 0, 100, &[]).await.unwrap(), 2);
+    assert_eq!(store.count_addressed_after(&group, "0xbob", 2, 100, &[]).await.unwrap(), 1);
+    assert_eq!(store.count_addressed_after(&group, "0xbob", 0, 1, &[]).await.unwrap(), 1);
+    assert_eq!(store.count_addressed_after(&group, "0xalice", 0, 100, &[]).await.unwrap(), 0);
+    let blocked = vec!["0xalice".to_string()];
+    assert_eq!(store.count_addressed_after(&group, "0xbob", 0, 100, &blocked).await.unwrap(), 0);
+
+    store.set_reaction(&mine, "0xalice", "\u{1f525}", true).await.unwrap();
+    store.set_reaction(&mine, "0xalice", "\u{2764}\u{fe0f}", true).await.unwrap();
+    store.set_reaction(&mine, "0xcarol", "\u{2764}\u{fe0f}", true).await.unwrap();
+    let all = store.reaction_summaries(&[mine.id], None, &[]).await.unwrap();
+    assert_eq!(all[&mine.id].len(), 2);
+    let visible = store.reaction_summaries(&[mine.id], None, &blocked).await.unwrap();
+    let list = &visible[&mine.id];
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].count, 1);
+    assert_eq!(list[0].reactors, vec!["0xcarol".to_string()]);
 }
 
 #[tokio::test]

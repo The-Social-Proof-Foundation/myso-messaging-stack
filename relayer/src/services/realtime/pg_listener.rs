@@ -159,7 +159,7 @@ impl PgListenerService {
                                 match self
                                     .public_groups
                                     .store()
-                                    .reaction_summaries(&[wire.id], None)
+                                    .reaction_summaries(&[wire.id], None, &[])
                                     .await
                                 {
                                     Ok(mut found) => {
