@@ -1832,7 +1832,7 @@ pub async fn get_public_addressed_count(
     Ok(Json(serde_json::json!({ "group_id": group.group_id, "count": count })))
 }
 
-/// GET /v1/public-groups/:group_id/online-count — live readers on this relayer instance.
+/// GET /v1/public-groups/:group_id/online-count — members who are online and share their presence.
 pub async fn get_public_online_count(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1840,10 +1840,13 @@ pub async fn get_public_online_count(
 ) -> Result<Response, ApiError> {
     check_ip(&state, &headers, IpBucket::Discovery).await?;
     let group = visible_group(&state, &group_id)?;
-    let online = state
-        .public_online
-        .online(&state.realtime_hub, &group.group_id)
-        .await;
+    let mut online = 0usize;
+    for member in state.membership_store.list_member_addresses(&group.group_id) {
+        let live = state.presence_registry.is_online(&member);
+        if crate::services::presence_sync::effective_online_in_group(&state, &group.group_id, &member, live).await {
+            online += 1;
+        }
+    }
     Ok(cached(serde_json::json!({ "group_id": group.group_id, "online": online })))
 }
 

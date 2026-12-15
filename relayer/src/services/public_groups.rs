@@ -244,7 +244,10 @@ fn apply_to_group(
     member_count: impl FnOnce() -> i64,
 ) -> bool {
     match event {
-        PublicGroupChainEvent::Created { .. } => true,
+        PublicGroupChainEvent::Created { .. } => {
+            group.member_count = group.member_count.max(1);
+            true
+        }
         PublicGroupChainEvent::Joined { member_count, .. }
         | PublicGroupChainEvent::Left { member_count, .. } => {
             group.member_count = i64::try_from(*member_count).unwrap_or(i64::MAX);
