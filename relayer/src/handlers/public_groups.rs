@@ -2211,6 +2211,64 @@ pub async fn get_public_online_count(
     Ok(cached(serde_json::json!({ "group_id": group.group_id, "online": online })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct OnlineMembersQuery {
+    /// Comma-separated addresses to check (the member rows on screen).
+    pub addresses: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OnlineMembersResponse {
+    pub group_id: String,
+    pub online: Vec<String>,
+}
+
+/// GET /v1/public-groups/:group_id/online-members?addresses=a,b
+///
+/// Which of the named members are online, by the same rules as `online-count`: members only,
+/// and anyone hiding their presence in this group is left out.
+pub async fn get_public_online_members(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(group_id): Path<String>,
+    Query(q): Query<OnlineMembersQuery>,
+) -> Result<Response, ApiError> {
+    check_ip(&state, &headers, IpBucket::Discovery).await?;
+    let group = visible_group(&state, &group_id)?;
+    let mut wanted: Vec<String> = q
+        .addresses
+        .split(',')
+        .filter_map(|a| normalize_address(a.trim()))
+        .collect();
+    wanted.sort();
+    wanted.dedup();
+    if wanted.len() > MEMBERS_LOOKUP_MAX {
+        return Err(ApiError::BadRequest(format!(
+            "at most {MEMBERS_LOOKUP_MAX} addresses"
+        )));
+    }
+    let live: Vec<String> = wanted
+        .into_iter()
+        .filter(|m| {
+            state.presence_registry.is_online(m)
+                && state
+                    .membership_store
+                    .has_permission(&group.group_id, m, MessagingPermission::MessagingReader)
+        })
+        .collect();
+    let hidden = state
+        .storage
+        .list_hidden_presence(&group.group_id, &live)
+        .await
+        .unwrap_or_default();
+    let online = live.into_iter().filter(|m| !hidden.contains(m)).collect();
+    Ok(Json(OnlineMembersResponse {
+        group_id: group.group_id,
+        online,
+    })
+    .into_response())
+}
+
 #[derive(Debug, Serialize)]
 pub struct SignatureResponse {
     pub message_id: Uuid,

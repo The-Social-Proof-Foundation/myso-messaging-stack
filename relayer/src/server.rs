@@ -485,6 +485,10 @@ pub fn build_router(app_state: AppState, auth_state: AuthState, config: &Config)
                 "/v1/public-groups/:group_id/online-count",
                 get(public_groups::get_public_online_count),
             )
+            .route(
+                "/v1/public-groups/:group_id/online-members",
+                get(public_groups::get_public_online_members),
+            )
             .route("/v1/public-groups/:group_id/ws", get(public_groups::public_ws))
             .route(
                 "/v1/public-messages/:message_id/signature",
