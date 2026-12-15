@@ -1036,6 +1036,27 @@ impl StorageAdapter for PostgresStorage {
         .map_err(|e| StorageError::OperationFailed(e.to_string()))
     }
 
+    async fn list_hidden_presence(
+        &self,
+        group_id: &str,
+        wallets: &[String],
+    ) -> StorageResult<std::collections::HashSet<String>> {
+        if wallets.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let rows = sqlx::query(
+            r#"SELECT wallet
+               FROM conversation_preferences
+               WHERE group_id = $1 AND wallet = ANY($2) AND hide_online_presence"#,
+        )
+        .bind(group_id)
+        .bind(wallets)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StorageError::OperationFailed(e.to_string()))?;
+        Ok(rows.iter().map(|r| r.get("wallet")).collect())
+    }
+
     async fn list_notification_modes(
         &self,
         group_id: &str,

@@ -225,6 +225,24 @@ impl PublicGroupRegistry {
         if let Err(e) = self.store.upsert_group(&updated).await {
             warn!("public group {} persist failed: {e}", updated.group_id);
         }
+        let joins = match event {
+            PublicGroupChainEvent::Created { creator, .. } => Some((creator, true)),
+            PublicGroupChainEvent::Joined { member, .. } => Some((member, true)),
+            PublicGroupChainEvent::Left { member, .. } | PublicGroupChainEvent::Banned { member, .. } => {
+                Some((member, false))
+            }
+            _ => None,
+        };
+        if let Some((member, joined)) = joins {
+            let result = if joined {
+                self.store.record_member_joined(&updated.group_id, member, now).await
+            } else {
+                self.store.remove_member_joined(&updated.group_id, member).await
+            };
+            if let Err(e) = result {
+                warn!("public group {} join time for {member} failed: {e}", updated.group_id);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -428,6 +446,35 @@ mod tests {
         let r = PublicGroupRegistry::new(store);
         r.load().await.unwrap();
         r
+    }
+
+    #[tokio::test]
+    async fn records_and_clears_member_join_times() {
+        let store: Arc<dyn PublicGroupStore> = Arc::new(InMemoryPublicGroupStore::new());
+        let r = registry_with_store(Arc::clone(&store)).await;
+        let none = HashSet::new();
+        let t0 = Utc::now();
+        r.apply(&created("0xg", "0xalice", "Room"), &none, || 0, t0).await;
+        let t1 = t0 + chrono::Duration::minutes(5);
+        let joined = PublicGroupChainEvent::Joined {
+            group_id: "0xg".into(),
+            member: "0xBob".into(),
+            member_count: 2,
+        };
+        r.apply(&joined, &none, || 0, t1).await;
+        let wanted = vec!["0xalice".to_string(), "0xbob".to_string(), "0xcarol".to_string()];
+        let times = store.member_joined_at("0xg", &wanted).await.unwrap();
+        assert_eq!(times.get("0xalice"), Some(&t0));
+        assert_eq!(times.get("0xbob"), Some(&t1));
+        assert!(!times.contains_key("0xcarol"));
+        let left = PublicGroupChainEvent::Left {
+            group_id: "0xg".into(),
+            member: "0xbob".into(),
+            member_count: 1,
+        };
+        r.apply(&left, &none, || 0, t1).await;
+        let times = store.member_joined_at("0xg", &wanted).await.unwrap();
+        assert!(!times.contains_key("0xbob"));
     }
 
     #[tokio::test]

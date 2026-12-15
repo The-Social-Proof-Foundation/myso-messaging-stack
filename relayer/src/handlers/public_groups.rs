@@ -1684,17 +1684,121 @@ pub async fn get_public_messages(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct MediaQuery {
+    /// `image`, `gif`, `video`, or comma-separated; every kind when absent or `all`.
+    pub kind: Option<String>,
+    pub before_order: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+/// Most messages one media page reads (a message can carry several pieces).
+const MEDIA_PAGE_MAX: i64 = 60;
+
+#[derive(Debug, Serialize)]
+pub struct MediaItem {
+    pub message_id: Uuid,
+    pub order: i64,
+    pub sender: String,
+    pub created_at: DateTime<Utc>,
+    pub kind: crate::models::PublicMediaKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<crate::models::PublicAttachmentRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gif_url: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MediaResponse {
+    pub items: Vec<MediaItem>,
+    pub has_more: bool,
+    /// Pass as `before_order` for the next (older) page.
+    pub next_before_order: Option<i64>,
+}
+
+/// GET /v1/public-groups/:group_id/media?kind=&before_order=&limit= — photos, GIFs and videos
+/// from visible messages, newest first.
+pub async fn get_public_media(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(group_id): Path<String>,
+    Query(q): Query<MediaQuery>,
+) -> Result<Response, ApiError> {
+    check_ip(&state, &headers, IpBucket::History).await?;
+    let group = readable_group(&state, &group_id)?;
+    let mut kinds = Vec::new();
+    if let Some(raw) = q.kind.as_deref().filter(|k| !k.is_empty() && *k != "all") {
+        for part in raw.split(',') {
+            let kind = crate::models::PublicMediaKind::parse(part.trim())
+                .ok_or_else(|| ApiError::BadRequest("kind must be image, gif, video or all".into()))?;
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+    }
+    let limit = q.limit.unwrap_or(MEDIA_PAGE_MAX).clamp(1, MEDIA_PAGE_MAX);
+    let mut rows = state
+        .public_groups
+        .store()
+        .list_media_messages(&group.group_id, &kinds, q.before_order, limit + 1)
+        .await?;
+    let has_more = rows.len() as i64 > limit;
+    rows.truncate(limit as usize);
+    let next_before_order = has_more.then(|| rows.last().map(|m| m.seq)).flatten();
+    let items = rows
+        .iter()
+        .flat_map(|m| {
+            crate::models::media_pieces(m, &kinds).into_iter().map(|piece| MediaItem {
+                message_id: m.id,
+                order: m.seq,
+                sender: m.sender.clone(),
+                created_at: m.created_at,
+                kind: piece.kind,
+                attachment: piece.attachment,
+                gif_url: piece.gif_url,
+            })
+        })
+        .collect();
+    Ok(cached(MediaResponse {
+        items,
+        has_more,
+        next_before_order,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
 pub struct MembersQuery {
     pub cursor: Option<String>,
     pub limit: Option<usize>,
     /// `staff` lists admins and moderators only.
     pub role: Option<String>,
+    /// Comma-separated addresses: returns only those that are members (member search).
+    pub addresses: Option<String>,
 }
+
+/// Most addresses one `addresses` member lookup may name.
+const MEMBERS_LOOKUP_MAX: usize = 50;
 
 #[derive(Debug, Serialize)]
 pub struct MembersResponse {
     pub members: Vec<String>,
     pub next_cursor: Option<String>,
+    /// RFC 3339 join time per listed member, when known.
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub joined_at: std::collections::HashMap<String, String>,
+}
+
+async fn join_times(
+    state: &AppState,
+    group_id: &str,
+    members: &[String],
+) -> std::collections::HashMap<String, String> {
+    match state.public_groups.store().member_joined_at(group_id, members).await {
+        Ok(times) => times.into_iter().map(|(m, at)| (m, at.to_rfc3339())).collect(),
+        Err(e) => {
+            tracing::warn!("public members join times for {group_id}: {e}");
+            std::collections::HashMap::new()
+        }
+    }
 }
 
 /// GET /v1/public-groups/:group_id/members?cursor=&limit=&role=staff
@@ -1706,6 +1810,33 @@ pub async fn get_public_members(
 ) -> Result<Response, ApiError> {
     check_ip(&state, &headers, IpBucket::Discovery).await?;
     let group = visible_group(&state, &group_id)?;
+    if let Some(raw) = q.addresses.as_deref() {
+        let wanted: Vec<String> = raw
+            .split(',')
+            .filter_map(|a| normalize_address(a.trim()))
+            .collect();
+        if wanted.len() > MEMBERS_LOOKUP_MAX {
+            return Err(ApiError::BadRequest(format!(
+                "at most {MEMBERS_LOOKUP_MAX} addresses"
+            )));
+        }
+        let mut members: Vec<String> = wanted
+            .into_iter()
+            .filter(|m| {
+                state
+                    .membership_store
+                    .has_permission(&group.group_id, m, MessagingPermission::MessagingReader)
+            })
+            .collect();
+        members.sort();
+        members.dedup();
+        let joined_at = join_times(&state, &group.group_id, &members).await;
+        return Ok(cached(MembersResponse {
+            members,
+            next_cursor: None,
+            joined_at,
+        }));
+    }
     let mut members: Vec<String> = match q.role.as_deref() {
         Some("staff") => group.staff.clone(),
         None => state
@@ -1730,9 +1861,11 @@ pub async fn get_public_members(
     let next_cursor = (start + page.len() < members.len())
         .then(|| page.last().cloned())
         .flatten();
+    let joined_at = join_times(&state, &group.group_id, &page).await;
     Ok(cached(MembersResponse {
         members: page,
         next_cursor,
+        joined_at,
     }))
 }
 
@@ -1840,13 +1973,18 @@ pub async fn get_public_online_count(
 ) -> Result<Response, ApiError> {
     check_ip(&state, &headers, IpBucket::Discovery).await?;
     let group = visible_group(&state, &group_id)?;
-    let mut online = 0usize;
-    for member in state.membership_store.list_member_addresses(&group.group_id) {
-        let live = state.presence_registry.is_online(&member);
-        if crate::services::presence_sync::effective_online_in_group(&state, &group.group_id, &member, live).await {
-            online += 1;
-        }
-    }
+    let live: Vec<String> = state
+        .membership_store
+        .list_member_addresses(&group.group_id)
+        .into_iter()
+        .filter(|member| state.presence_registry.is_online(member))
+        .collect();
+    let hidden = state
+        .storage
+        .list_hidden_presence(&group.group_id, &live)
+        .await
+        .unwrap_or_default();
+    let online = live.iter().filter(|member| !hidden.contains(*member)).count();
     Ok(cached(serde_json::json!({ "group_id": group.group_id, "online": online })))
 }
 

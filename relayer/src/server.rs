@@ -470,6 +470,10 @@ pub fn build_router(app_state: AppState, auth_state: AuthState, config: &Config)
                 get(public_groups::get_public_members),
             )
             .route(
+                "/v1/public-groups/:group_id/media",
+                get(public_groups::get_public_media),
+            )
+            .route(
                 "/v1/public-groups/:group_id/members/:address",
                 get(public_groups::get_public_membership),
             )

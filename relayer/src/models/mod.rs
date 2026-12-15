@@ -32,6 +32,7 @@ pub use message::{Message, SyncStatus};
 pub use message_attribution::MessageAttribution;
 pub use paid_escrow::PaidEscrowRecord;
 pub use public_group::{
+    gif_url_in, media_pieces, PublicMediaKind, PublicMediaPiece,
     PublicAttachment, PublicAttachmentRef, PublicGroup, PublicMessage, PublicMessageSignature,
     PublicRemoval, PublicReport, PublicRestriction,
 };

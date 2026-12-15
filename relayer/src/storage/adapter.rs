@@ -357,6 +357,13 @@ pub trait StorageAdapter: Send + Sync {
         mode: &str,
     ) -> StorageResult<Vec<String>>;
 
+    /// Wallets in a group that hide their online status (batched; missing → shown).
+    async fn list_hidden_presence(
+        &self,
+        group_id: &str,
+        wallets: &[String],
+    ) -> StorageResult<std::collections::HashSet<String>>;
+
     /// Batched `notification_mode` for wallets in a group (missing keys → treat as `all`).
     async fn list_notification_modes(
         &self,

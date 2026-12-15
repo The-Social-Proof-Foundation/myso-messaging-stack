@@ -747,6 +747,25 @@ impl StorageAdapter for InMemoryStorage {
             .collect())
     }
 
+    async fn list_hidden_presence(
+        &self,
+        group_id: &str,
+        wallets: &[String],
+    ) -> StorageResult<std::collections::HashSet<String>> {
+        let map = self
+            .conversation_preferences
+            .read()
+            .map_err(|e| StorageError::OperationFailed(format!("Lock poisoned: {}", e)))?;
+        Ok(wallets
+            .iter()
+            .filter(|wallet| {
+                map.get(&(group_id.to_string(), (*wallet).clone()))
+                    .is_some_and(|prefs| prefs.hide_online_presence)
+            })
+            .cloned()
+            .collect())
+    }
+
     async fn list_notification_modes(
         &self,
         group_id: &str,

@@ -201,3 +201,81 @@ pub struct PublicMessageSignature {
     pub multisig_public_key: Option<Vec<u8>>,
     pub member_index: Option<i16>,
 }
+
+// === Media ===
+
+/// Host of GIFs picked in the app; they're sent as a link in the message text.
+pub const GIPHY_MEDIA_PREFIX: &str = "https://media.giphy.com/media/";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PublicMediaKind {
+    Image,
+    Gif,
+    Video,
+}
+
+impl PublicMediaKind {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "image" => Some(Self::Image),
+            "gif" => Some(Self::Gif),
+            "video" => Some(Self::Video),
+            _ => None,
+        }
+    }
+
+    pub fn of_mime(mime: &str) -> Option<Self> {
+        if mime.eq_ignore_ascii_case("image/gif") {
+            Some(Self::Gif)
+        } else if mime.starts_with("image/") {
+            Some(Self::Image)
+        } else if mime.starts_with("video/") {
+            Some(Self::Video)
+        } else {
+            None
+        }
+    }
+}
+
+/// One photo, GIF or video in a message: an uploaded attachment, or a GIF link in the text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicMediaPiece {
+    pub kind: PublicMediaKind,
+    pub attachment: Option<PublicAttachmentRef>,
+    pub gif_url: Option<String>,
+}
+
+/// The first GIPHY link in a message's text.
+pub fn gif_url_in(text: &str) -> Option<String> {
+    let start = text.find(GIPHY_MEDIA_PREFIX)?;
+    let url: String = text[start..].chars().take_while(|c| !c.is_whitespace()).collect();
+    (url.len() > GIPHY_MEDIA_PREFIX.len()).then_some(url)
+}
+
+/// Media in a message, in order, limited to `kinds` (all kinds when empty).
+pub fn media_pieces(message: &PublicMessage, kinds: &[PublicMediaKind]) -> Vec<PublicMediaPiece> {
+    let wanted = |k: PublicMediaKind| kinds.is_empty() || kinds.contains(&k);
+    let mut pieces: Vec<PublicMediaPiece> = message
+        .attachments
+        .iter()
+        .filter_map(|a| {
+            let kind = PublicMediaKind::of_mime(&a.mime_type)?;
+            wanted(kind).then(|| PublicMediaPiece {
+                kind,
+                attachment: Some(a.clone()),
+                gif_url: None,
+            })
+        })
+        .collect();
+    if wanted(PublicMediaKind::Gif) {
+        if let Some(url) = gif_url_in(&message.text) {
+            pieces.push(PublicMediaPiece {
+                kind: PublicMediaKind::Gif,
+                attachment: None,
+                gif_url: Some(url),
+            });
+        }
+    }
+    pieces
+}

@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::auth::MembershipStoreType;
 use crate::models::public_group::REPORT_OPEN;
 use crate::models::{
-    PublicAttachment, PublicGroup, PublicMessage, PublicMessageSignature, PublicRemoval,
+    media_pieces, PublicAttachment, PublicMediaKind, PublicGroup, PublicMessage, PublicMessageSignature, PublicRemoval,
     PublicReport, PublicRestriction,
 };
 use crate::services::realtime::{
@@ -66,6 +66,16 @@ pub trait PublicGroupStore: Send + Sync {
     ) -> StorageResult<Vec<PublicMessage>>;
 
     async fn get_signature(&self, message_id: Uuid) -> StorageResult<Option<PublicMessageSignature>>;
+
+    /// Visible (not deleted or hidden) messages carrying media of `kinds` (all when empty),
+    /// newest first, older than `before_seq`.
+    async fn list_media_messages(
+        &self,
+        group_id: &str,
+        kinds: &[PublicMediaKind],
+        before_seq: Option<i64>,
+        limit: i64,
+    ) -> StorageResult<Vec<PublicMessage>>;
 
     /// Visible messages after `after_seq`, from someone else, that mention `wallet` or reply to
     /// one of its messages; counts up to `cap`.
@@ -123,6 +133,23 @@ pub trait PublicGroupStore: Send + Sync {
 
     /// Marks every removal not yet in a digest as sent and returns them, oldest first.
     async fn take_undigested_removals(&self) -> StorageResult<Vec<PublicRemoval>>;
+
+    /// Records when `member` joined (chain time); a rejoin replaces the earlier time.
+    async fn record_member_joined(
+        &self,
+        group_id: &str,
+        member: &str,
+        at: DateTime<Utc>,
+    ) -> StorageResult<()>;
+
+    async fn remove_member_joined(&self, group_id: &str, member: &str) -> StorageResult<()>;
+
+    /// Join times for the given members (lowercased keys); members without one are absent.
+    async fn member_joined_at(
+        &self,
+        group_id: &str,
+        members: &[String],
+    ) -> StorageResult<HashMap<String, DateTime<Utc>>>;
 }
 
 // === In-memory ===
@@ -138,6 +165,7 @@ struct MemoryState {
     attachments: HashMap<Uuid, PublicAttachment>,
     restrictions: HashMap<String, PublicRestriction>,
     removals: Vec<(PublicRemoval, bool)>,
+    member_joins: HashMap<(String, String), DateTime<Utc>>,
 }
 
 /// In-memory store for local dev and tests (paired with `MEMBERSHIP_STORE_TYPE=memory`).
@@ -266,6 +294,29 @@ impl PublicGroupStore for InMemoryPublicGroupStore {
     async fn get_signature(&self, message_id: Uuid) -> StorageResult<Option<PublicMessageSignature>> {
         let state = self.state.read().map_err(poisoned)?;
         Ok(state.signatures.get(&message_id).cloned())
+    }
+
+    async fn list_media_messages(
+        &self,
+        group_id: &str,
+        kinds: &[PublicMediaKind],
+        before_seq: Option<i64>,
+        limit: i64,
+    ) -> StorageResult<Vec<PublicMessage>> {
+        let state = self.state.read().map_err(poisoned)?;
+        let Some(ids) = state.by_group.get(group_id) else {
+            return Ok(vec![]);
+        };
+        Ok(ids
+            .iter()
+            .rev()
+            .map(|id| &state.messages[id])
+            .filter(|m| m.deleted_at.is_none() && m.hidden_at.is_none())
+            .filter(|m| before_seq.is_none_or(|b| m.seq < b))
+            .filter(|m| !media_pieces(m, kinds).is_empty())
+            .take(limit.max(0) as usize)
+            .cloned()
+            .collect())
     }
 
     async fn count_addressed_after(
@@ -434,6 +485,46 @@ impl PublicGroupStore for InMemoryPublicGroupStore {
         }
         taken.sort_by_key(|r| r.removed_at);
         Ok(taken)
+    }
+
+    async fn record_member_joined(
+        &self,
+        group_id: &str,
+        member: &str,
+        at: DateTime<Utc>,
+    ) -> StorageResult<()> {
+        let mut state = self.state.write().map_err(poisoned)?;
+        state
+            .member_joins
+            .insert((group_id.to_ascii_lowercase(), member.to_ascii_lowercase()), at);
+        Ok(())
+    }
+
+    async fn remove_member_joined(&self, group_id: &str, member: &str) -> StorageResult<()> {
+        let mut state = self.state.write().map_err(poisoned)?;
+        state
+            .member_joins
+            .remove(&(group_id.to_ascii_lowercase(), member.to_ascii_lowercase()));
+        Ok(())
+    }
+
+    async fn member_joined_at(
+        &self,
+        group_id: &str,
+        members: &[String],
+    ) -> StorageResult<HashMap<String, DateTime<Utc>>> {
+        let state = self.state.read().map_err(poisoned)?;
+        let group = group_id.to_ascii_lowercase();
+        Ok(members
+            .iter()
+            .filter_map(|m| {
+                let key = m.to_ascii_lowercase();
+                state
+                    .member_joins
+                    .get(&(group.clone(), key.clone()))
+                    .map(|at| (key, *at))
+            })
+            .collect())
     }
 }
 
@@ -776,6 +867,42 @@ impl PublicGroupStore for PostgresPublicGroupStore {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
+    async fn list_media_messages(
+        &self,
+        group_id: &str,
+        kinds: &[PublicMediaKind],
+        before_seq: Option<i64>,
+        limit: i64,
+    ) -> StorageResult<Vec<PublicMessage>> {
+        let all = kinds.is_empty();
+        let want = |k| all || kinds.contains(&k);
+        let rows = sqlx::query_as::<_, PublicMessageRow>(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM public_messages \
+             WHERE group_id = $1 AND seq < $2 AND deleted_at IS NULL AND hidden_at IS NULL \
+               AND (attachments <> '[]'::jsonb OR text LIKE '%media.giphy.com/media/%') \
+               AND ( \
+                 ($3 AND EXISTS (SELECT 1 FROM jsonb_array_elements(attachments) a \
+                   WHERE a->>'mime_type' LIKE 'image/%' AND lower(a->>'mime_type') <> 'image/gif')) \
+                 OR ($4 AND (text LIKE '%media.giphy.com/media/%' \
+                   OR EXISTS (SELECT 1 FROM jsonb_array_elements(attachments) a \
+                     WHERE lower(a->>'mime_type') = 'image/gif'))) \
+                 OR ($5 AND EXISTS (SELECT 1 FROM jsonb_array_elements(attachments) a \
+                   WHERE a->>'mime_type' LIKE 'video/%')) \
+               ) \
+             ORDER BY seq DESC LIMIT $6"
+        ))
+        .bind(group_id)
+        .bind(before_seq.unwrap_or(i64::MAX))
+        .bind(want(PublicMediaKind::Image))
+        .bind(want(PublicMediaKind::Gif))
+        .bind(want(PublicMediaKind::Video))
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(op_failed)?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
     async fn count_addressed_after(
         &self,
         group_id: &str,
@@ -1035,6 +1162,56 @@ impl PublicGroupStore for PostgresPublicGroupStore {
                 removed_at: r.removed_at,
             })
             .collect())
+    }
+
+    async fn record_member_joined(
+        &self,
+        group_id: &str,
+        member: &str,
+        at: DateTime<Utc>,
+    ) -> StorageResult<()> {
+        sqlx::query(
+            "INSERT INTO public_group_member_joins (group_id, member, joined_at) VALUES ($1, $2, $3) \
+             ON CONFLICT (group_id, member) DO UPDATE SET joined_at = EXCLUDED.joined_at",
+        )
+        .bind(group_id.to_ascii_lowercase())
+        .bind(member.to_ascii_lowercase())
+        .bind(at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StorageError::OperationFailed(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn remove_member_joined(&self, group_id: &str, member: &str) -> StorageResult<()> {
+        sqlx::query("DELETE FROM public_group_member_joins WHERE group_id = $1 AND member = $2")
+            .bind(group_id.to_ascii_lowercase())
+            .bind(member.to_ascii_lowercase())
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StorageError::OperationFailed(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn member_joined_at(
+        &self,
+        group_id: &str,
+        members: &[String],
+    ) -> StorageResult<HashMap<String, DateTime<Utc>>> {
+        if members.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let lowered: Vec<String> = members.iter().map(|m| m.to_ascii_lowercase()).collect();
+        let rows: Vec<(String, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT member, joined_at FROM public_group_member_joins \
+             WHERE group_id = $1 AND member = ANY($2)",
+        )
+        .bind(group_id.to_ascii_lowercase())
+        .bind(&lowered)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StorageError::OperationFailed(e.to_string()))?;
+        Ok(rows.into_iter().collect())
     }
 }
 
@@ -1304,5 +1481,47 @@ mod tests {
         assert!(deleted.deleted_at.is_some());
         assert_eq!(deleted.deleted_by.as_deref(), Some("0xmod"));
         assert!(store.delete_message(Uuid::new_v4(), "0xmod").await.unwrap().is_none());
+    }
+
+    fn attachment_ref(mime: &str) -> crate::models::PublicAttachmentRef {
+        crate::models::PublicAttachmentRef {
+            id: Uuid::new_v4(),
+            mime_type: mime.to_string(),
+            size: 10,
+            hash: "h".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn in_memory_lists_media_by_kind_newest_first() {
+        let store = InMemoryPublicGroupStore::new();
+        let group = PublicGroup::new("0xg".into(), "u".into(), "0xa".into(), "G".into(), Utc::now());
+        store.upsert_group(&group).await.unwrap();
+        let mut photo = message("0xg", "1");
+        photo.attachments = vec![attachment_ref("image/jpeg")];
+        let photo = store.insert_message(photo, signature()).await.unwrap().message;
+        store.insert_message(message("0xg", "2"), signature()).await.unwrap();
+        let mut gif = message("0xg", "3");
+        gif.text = "lol https://media.giphy.com/media/abc/200w.gif#w=200&h=150".to_string();
+        let gif = store.insert_message(gif, signature()).await.unwrap().message;
+        let mut video = message("0xg", "4");
+        video.attachments = vec![attachment_ref("video/mp4")];
+        let video = store.insert_message(video, signature()).await.unwrap().message;
+        let mut gone = message("0xg", "5");
+        gone.attachments = vec![attachment_ref("image/png")];
+        let gone = store.insert_message(gone, signature()).await.unwrap().message;
+        store.delete_message(gone.id, "0xa").await.unwrap();
+
+        let all = store.list_media_messages("0xg", &[], None, 10).await.unwrap();
+        let ids: Vec<Uuid> = all.iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec![video.id, gif.id, photo.id]);
+
+        let gifs = store.list_media_messages("0xg", &[PublicMediaKind::Gif], None, 10).await.unwrap();
+        assert_eq!(gifs.len(), 1);
+        let pieces = media_pieces(&gifs[0], &[PublicMediaKind::Gif]);
+        assert_eq!(pieces[0].gif_url.as_deref(), Some("https://media.giphy.com/media/abc/200w.gif#w=200&h=150"));
+
+        let older = store.list_media_messages("0xg", &[], Some(gif.seq), 10).await.unwrap();
+        assert_eq!(older.iter().map(|m| m.id).collect::<Vec<_>>(), vec![photo.id]);
     }
 }
