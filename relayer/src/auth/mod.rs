@@ -7,6 +7,7 @@
 //! - Membership store trait with in-memory implementation (synced from Groups SDK events)
 //! - Axum middleware for request authentication
 
+pub mod address_alias;
 pub mod internal_sync;
 pub mod membership;
 pub mod membership_postgres;

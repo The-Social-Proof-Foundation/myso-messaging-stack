@@ -34,7 +34,8 @@ use std::sync::Arc;
 
 use super::{
     permissions::MessagingPermission,
-    request_sender::{parse_request_key, verify_request_sender},
+    address_alias,
+    request_sender::{parse_request_key, verify_request_sender_or_alias},
     signature::{strip_hex_prefix, validate_timestamp},
     types::{AuthContext, AuthError},
     MembershipStore,
@@ -85,7 +86,7 @@ pub async fn auth_middleware(
     };
 
     let (parts, body) = request.into_parts();
-    let (auth_context, body_bytes) = match authenticate(&state, &parts, body, &method).await {
+    let (auth_context, body_bytes) = match authenticate(&state, &parts, body, &method, false).await {
         Ok(authenticated) => authenticated,
         Err(response) => return response,
     };
@@ -115,7 +116,8 @@ pub async fn auth_middleware(
 
 /// Verifies who signed the request but not their group permissions: handlers behind it check
 /// permissions themselves (public groups, where e.g. authors delete their own messages without
-/// `MessagingDeleter`). `AuthContext.authorized_group` is the group the request names.
+/// `MessagingDeleter`). `AuthContext.authorized_group` is the group the request names. A key the
+/// sender lists as an on-chain alias signs for the sender here (a rotated recovery-phrase key).
 pub async fn signed_request_middleware(
     State(state): State<AuthState>,
     request: Request<Body>,
@@ -126,7 +128,7 @@ pub async fn signed_request_middleware(
         return next.run(request).await;
     }
     let (parts, body) = request.into_parts();
-    let (auth_context, body_bytes) = match authenticate(&state, &parts, body, &method).await {
+    let (auth_context, body_bytes) = match authenticate(&state, &parts, body, &method, true).await {
         Ok(authenticated) => authenticated,
         Err(response) => return response,
     };
@@ -142,6 +144,7 @@ async fn authenticate(
     parts: &axum::http::request::Parts,
     body: Body,
     method: &Method,
+    allow_alias: bool,
 ) -> Result<(AuthContext, axum::body::Bytes), Response> {
     // 1. Extract signature from X-Signature header
     let signature_hex = match get_header(&parts.headers, "x-signature") {
@@ -289,10 +292,16 @@ async fn authenticate(
 
     // 8-9. Verify the signature and that it belongs to sender_address
     //      (key derivation, or a chain-verified zkLogin proof).
-    let verified =
-        match verify_request_sender(&message_bytes, &signature_bytes, &request_key, &sender_address)
-            .await
-        {
+    let aliases = if allow_alias { address_alias::shared() } else { None };
+    let verified = match verify_request_sender_or_alias(
+        &message_bytes,
+        &signature_bytes,
+        &request_key,
+        &sender_address,
+        aliases,
+    )
+    .await
+    {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!("Signature verification failed: {}", e);

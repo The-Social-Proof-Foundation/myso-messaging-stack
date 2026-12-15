@@ -134,6 +134,11 @@ fn nonce() -> String {
 
 /// Body for POST /v1/public-messages, with the message signature over the v3 payload.
 fn post_body(signer: &Signer, text: &str) -> Value {
+    post_body_as(signer, &signer.address(), text)
+}
+
+/// `post_body` for `sender`, signed by `signer` (e.g. a key the sender lists as an alias).
+fn post_body_as(signer: &Signer, sender: &str, text: &str) -> Value {
     let nonce = nonce();
     let created_at_ms = Utc::now().timestamp_millis();
     let canonical = canonical_v3(&CanonicalFields {
@@ -150,7 +155,7 @@ fn post_body(signer: &Signer, text: &str) -> Value {
     let (signature, _) = signer.sign(canonical.as_bytes());
     json!({
         "group_id": GROUP,
-        "sender_address": signer.address(),
+        "sender_address": sender,
         "timestamp": Utc::now().timestamp(),
         "text": text,
         "nonce": nonce,
@@ -1170,4 +1175,53 @@ fn short_duration_rounds_up() {
     assert_eq!(short_duration(chrono::Duration::minutes(61)), "2h");
     assert_eq!(short_duration(chrono::Duration::minutes(45)), "45m");
     assert_eq!(short_duration(chrono::Duration::seconds(5)), "1m");
+}
+
+const ALIASED_ACCOUNT: &str = "0x00000000000000000000000000000000000000000000000000000000000c0ffe";
+
+struct ListedAliases(Vec<String>);
+
+#[async_trait::async_trait]
+impl messaging_relayer::auth::address_alias::AliasLookup for ListedAliases {
+    async fn aliases(&self, owner: &str) -> Result<Option<Vec<String>>, String> {
+        Ok((owner == ALIASED_ACCOUNT).then(|| self.0.clone()))
+    }
+}
+
+#[tokio::test]
+async fn an_accounts_alias_key_posts_for_it_and_other_keys_cannot() {
+    use messaging_relayer::auth::address_alias::{install, AliasVerifier, CACHE_TTL};
+    let rotated = Signer::new(42);
+    let stranger = Signer::new(43);
+    install(AliasVerifier::new(
+        Arc::new(ListedAliases(vec![rotated.address()])),
+        CACHE_TTL,
+    ));
+    let (app, state, membership) = app();
+    create_group(&state, ALIASED_ACCOUNT).await;
+    join(&membership, ALIASED_ACCOUNT);
+
+    let (status, created) = send(
+        &app,
+        signed_post(
+            &rotated,
+            "/v1/public-messages",
+            &post_body_as(&rotated, ALIASED_ACCOUNT, "posted with a rotated phrase"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["sender"], ALIASED_ACCOUNT);
+
+    let (status, refused) = send(
+        &app,
+        signed_post(
+            &stranger,
+            "/v1/public-messages",
+            &post_body_as(&stranger, ALIASED_ACCOUNT, "not my account"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{refused}");
+    assert_eq!(refused["code"], "ADDRESS_MISMATCH");
 }

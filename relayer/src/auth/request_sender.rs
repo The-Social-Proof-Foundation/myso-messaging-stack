@@ -5,6 +5,7 @@
 //! zkLogin request, verified by [`super::zklogin`]; just `03` marks a multisig request (social
 //! accounts), verified by [`super::multisig`].
 
+use super::address_alias::AliasVerifier;
 use super::multisig::{self, MultisigSender, MULTISIG_FLAG};
 use super::schemes::SignatureScheme;
 use super::signature::{verify_address_matches_pubkey, verify_signature};
@@ -115,6 +116,34 @@ pub async fn verify_request_sender(
                 multisig: Some(sender),
             })
         }
+    }
+}
+
+/// `verify_request_sender`, where a plain key whose address the sender lists as an on-chain alias
+/// also signs for the sender (a rotated recovery-phrase key). The signature is already checked
+/// when the address mismatch is reported.
+pub async fn verify_request_sender_or_alias(
+    message: &[u8],
+    signature: &[u8],
+    key: &RequestKey,
+    sender_address: &str,
+    aliases: Option<&AliasVerifier>,
+) -> Result<VerifiedSender, AuthError> {
+    match verify_request_sender(message, signature, key, sender_address).await {
+        Err(AuthError::AddressMismatch { expected, got }) => {
+            if let (RequestKey::Key { scheme, public_key }, Some(aliases)) = (key, aliases) {
+                if aliases.is_alias(sender_address, &expected).await {
+                    return Ok(VerifiedSender {
+                        scheme: *scheme,
+                        public_key: public_key.clone(),
+                        zklogin: false,
+                        multisig: None,
+                    });
+                }
+            }
+            Err(AuthError::AddressMismatch { expected, got })
+        }
+        other => other,
     }
 }
 
