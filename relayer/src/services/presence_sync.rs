@@ -26,6 +26,9 @@ use crate::state::AppState;
 
 /// Whether peers may observe this wallet as Online in `group_id`.
 async fn shares_online_in_group(state: &AppState, group_id: &str, wallet: &str) -> bool {
+    if hides_presence_globally(state, wallet).await {
+        return false;
+    }
     match state
         .storage
         .get_conversation_preferences(group_id, wallet)
@@ -41,6 +44,42 @@ async fn shares_online_in_group(state: &AppState, group_id: &str, wallet: &str) 
             // Fail open (show online) so a storage blip doesn't force everyone offline.
             true
         }
+    }
+}
+
+/// Account-wide "hide my online status". Fails open like the per-chat lookup.
+pub async fn hides_presence_globally(state: &AppState, wallet: &str) -> bool {
+    match state.storage.get_wallet_privacy_prefs(wallet).await {
+        Ok(prefs) => prefs.hide_online_presence,
+        Err(err) => {
+            warn!("global presence prefs lookup failed wallet={}: {}", wallet, err);
+            false
+        }
+    }
+}
+
+/// Re-publish a wallet's presence in every group after its account-wide setting flips.
+pub async fn publish_presence_for_wallet(state: &AppState, wallet: &str) {
+    if !state.realtime_enabled {
+        return;
+    }
+    if !state.inline_realtime_publish {
+        let signal = PresenceChangedSignal::new(
+            wallet.to_string(),
+            state.presence_registry.is_online(wallet),
+        );
+        match serde_json::to_string(&signal) {
+            Ok(payload) => {
+                if let Err(err) = state.storage.notify_realtime_event(&payload).await {
+                    warn!("presence prefs correction notify failed for {}: {}", wallet, err);
+                }
+            }
+            Err(err) => warn!("presence prefs correction serialize failed: {}", err),
+        }
+        return;
+    }
+    for group_id in state.membership_store.groups_for_member(wallet) {
+        publish_presence_for_group(state, &group_id, wallet).await;
     }
 }
 
@@ -62,7 +101,7 @@ pub async fn effective_online_in_group(
 /// Inline mode updates the one group; Postgres mode re-emits a wallet-level
 /// `presence.changed` so every instance re-fans out with prefs filtering.
 pub async fn publish_presence_for_group(state: &AppState, group_id: &str, wallet: &str) {
-    if !state.realtime_enabled {
+    if !state.realtime_enabled || state.public_groups.is_public(group_id) {
         return;
     }
     let registry_online = state.presence_registry.is_online(wallet);

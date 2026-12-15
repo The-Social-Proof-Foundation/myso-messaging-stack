@@ -166,7 +166,8 @@ pub async fn get_group_presence(
             .await
             .map_err(ApiError::from)?
             .unwrap_or_else(ConversationPreferences::defaults)
-            .hide_online_presence;
+            .hide_online_presence
+            || crate::services::presence_sync::hides_presence_globally(&state, &member).await;
         if hide {
             entries.push(PresenceEntry {
                 member,
@@ -235,11 +236,24 @@ pub async fn post_receipts(
         .await
         .map_err(ApiError::from)?
         .unwrap_or_else(ConversationPreferences::defaults);
-    let (delivered_upto, read_upto) = match prefs.receipt_mode.as_str() {
+    let (delivered_upto, mut read_upto) = match prefs.receipt_mode.as_str() {
         "none" => (None, None),
         "delivered_only" => (body.delivered_upto, None),
         _ => (body.delivered_upto, body.read_upto),
     };
+    // Account-wide "no read receipts" works like `delivered_only` in every private chat. Public
+    // groups keep the member's own watermark (never fanned out) so their unread counts still work.
+    if read_upto.is_some() && !state.public_groups.is_public(&group_id) {
+        let hides_reads = state
+            .storage
+            .get_wallet_privacy_prefs(member)
+            .await
+            .map_err(ApiError::from)?
+            .hide_read_receipts;
+        if hides_reads {
+            read_upto = None;
+        }
+    }
     let updated = state
         .storage
         .advance_member_receipts(&group_id, member, delivered_upto, read_upto)

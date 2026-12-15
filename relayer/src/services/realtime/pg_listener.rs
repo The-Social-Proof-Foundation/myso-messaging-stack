@@ -222,12 +222,18 @@ impl PgListenerService {
                             continue;
                         }
                     };
+                    let hidden_everywhere = signal.online
+                        && self
+                            .storage
+                            .get_wallet_privacy_prefs(&signal.member)
+                            .await
+                            .is_ok_and(|prefs| prefs.hide_online_presence);
                     for group_id in self.membership_store.groups_for_member(&signal.member) {
                         // Public groups show an aggregate online count, not per-member presence.
                         if self.public_groups.is_public(&group_id) {
                             continue;
                         }
-                        let online = if signal.online {
+                        let online = if signal.online && !hidden_everywhere {
                             match self
                                 .storage
                                 .get_conversation_preferences(&group_id, &signal.member)

@@ -39,6 +39,7 @@ pub struct InMemoryStorage {
     paid_escrows: RwLock<HashMap<(String, i64), PaidEscrowRecord>>,
     /// Per-member conversation prefs keyed by `(group_id, wallet)`.
     conversation_preferences: RwLock<HashMap<(String, String), ConversationPreferences>>,
+    wallet_privacy: RwLock<HashMap<String, crate::models::WalletPrivacyPrefs>>,
     /// Metadata-only conversation reports. No message content.
     conversation_reports: RwLock<Vec<ConversationReport>>,
     /// v2 encrypted-event pushes: (group_id, wallet, event_id, event_order, sender, at).
@@ -61,6 +62,7 @@ impl InMemoryStorage {
             last_active: RwLock::new(HashMap::new()),
             paid_escrows: RwLock::new(HashMap::new()),
             conversation_preferences: RwLock::new(HashMap::new()),
+            wallet_privacy: RwLock::new(HashMap::new()),
             conversation_reports: RwLock::new(Vec::new()),
             event_notifications: RwLock::new(Vec::new()),
         }
@@ -756,14 +758,46 @@ impl StorageAdapter for InMemoryStorage {
             .conversation_preferences
             .read()
             .map_err(|e| StorageError::OperationFailed(format!("Lock poisoned: {}", e)))?;
+        let global = self
+            .wallet_privacy
+            .read()
+            .map_err(|e| StorageError::OperationFailed(format!("Lock poisoned: {}", e)))?;
         Ok(wallets
             .iter()
             .filter(|wallet| {
-                map.get(&(group_id.to_string(), (*wallet).clone()))
+                global
+                    .get(&wallet.to_ascii_lowercase())
                     .is_some_and(|prefs| prefs.hide_online_presence)
+                    || map
+                        .get(&(group_id.to_string(), (*wallet).clone()))
+                        .is_some_and(|prefs| prefs.hide_online_presence)
             })
             .cloned()
             .collect())
+    }
+
+    async fn get_wallet_privacy_prefs(
+        &self,
+        wallet: &str,
+    ) -> StorageResult<crate::models::WalletPrivacyPrefs> {
+        let map = self
+            .wallet_privacy
+            .read()
+            .map_err(|e| StorageError::OperationFailed(format!("Lock poisoned: {}", e)))?;
+        Ok(map.get(&wallet.to_ascii_lowercase()).copied().unwrap_or_default())
+    }
+
+    async fn set_wallet_privacy_prefs(
+        &self,
+        wallet: &str,
+        prefs: crate::models::WalletPrivacyPrefs,
+    ) -> StorageResult<()> {
+        let mut map = self
+            .wallet_privacy
+            .write()
+            .map_err(|e| StorageError::OperationFailed(format!("Lock poisoned: {}", e)))?;
+        map.insert(wallet.to_ascii_lowercase(), prefs);
+        Ok(())
     }
 
     async fn list_notification_modes(
@@ -1726,6 +1760,31 @@ mod tests {
             .unwrap();
         assert_eq!(modes.get("0xalice").map(String::as_str), Some("none"));
         assert!(!modes.contains_key("0xbob"));
+    }
+
+    #[tokio::test]
+    async fn global_presence_hide_applies_in_every_group() {
+        let storage = InMemoryStorage::new();
+        let wallets = vec!["0xA".to_string(), "0xb".to_string()];
+        assert!(storage.list_hidden_presence("g1", &wallets).await.unwrap().is_empty());
+
+        let hide = crate::models::WalletPrivacyPrefs {
+            hide_online_presence: true,
+            hide_read_receipts: false,
+        };
+        storage.set_wallet_privacy_prefs("0xa", hide).await.unwrap();
+        assert_eq!(storage.get_wallet_privacy_prefs("0xA").await.unwrap(), hide);
+        for group in ["g1", "g2"] {
+            let hidden = storage.list_hidden_presence(group, &wallets).await.unwrap();
+            assert_eq!(hidden, std::collections::HashSet::from(["0xA".to_string()]));
+        }
+
+        storage
+            .set_wallet_privacy_prefs("0xa", crate::models::WalletPrivacyPrefs::default())
+            .await
+            .unwrap();
+        assert!(!storage.get_wallet_privacy_prefs("0xa").await.unwrap().hide_online_presence);
+        assert!(storage.list_hidden_presence("g1", &wallets).await.unwrap().is_empty());
     }
 
     #[tokio::test]

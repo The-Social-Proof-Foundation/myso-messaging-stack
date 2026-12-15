@@ -1036,6 +1036,47 @@ impl StorageAdapter for PostgresStorage {
         .map_err(|e| StorageError::OperationFailed(e.to_string()))
     }
 
+    async fn get_wallet_privacy_prefs(
+        &self,
+        wallet: &str,
+    ) -> StorageResult<crate::models::WalletPrivacyPrefs> {
+        let row = sqlx::query(
+            "SELECT hide_online_presence, hide_read_receipts FROM wallet_privacy_prefs WHERE wallet = $1",
+        )
+        .bind(wallet.to_ascii_lowercase())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| StorageError::OperationFailed(e.to_string()))?;
+        Ok(row
+            .map(|r| crate::models::WalletPrivacyPrefs {
+                hide_online_presence: r.get("hide_online_presence"),
+                hide_read_receipts: r.get("hide_read_receipts"),
+            })
+            .unwrap_or_default())
+    }
+
+    async fn set_wallet_privacy_prefs(
+        &self,
+        wallet: &str,
+        prefs: crate::models::WalletPrivacyPrefs,
+    ) -> StorageResult<()> {
+        sqlx::query(
+            r#"INSERT INTO wallet_privacy_prefs (wallet, hide_online_presence, hide_read_receipts, updated_at)
+               VALUES ($1, $2, $3, NOW())
+               ON CONFLICT (wallet) DO UPDATE
+               SET hide_online_presence = EXCLUDED.hide_online_presence,
+                   hide_read_receipts = EXCLUDED.hide_read_receipts,
+                   updated_at = NOW()"#,
+        )
+        .bind(wallet.to_ascii_lowercase())
+        .bind(prefs.hide_online_presence)
+        .bind(prefs.hide_read_receipts)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StorageError::OperationFailed(e.to_string()))?;
+        Ok(())
+    }
+
     async fn list_hidden_presence(
         &self,
         group_id: &str,
@@ -1047,7 +1088,11 @@ impl StorageAdapter for PostgresStorage {
         let rows = sqlx::query(
             r#"SELECT wallet
                FROM conversation_preferences
-               WHERE group_id = $1 AND wallet = ANY($2) AND hide_online_presence"#,
+               WHERE group_id = $1 AND wallet = ANY($2) AND hide_online_presence
+               UNION
+               SELECT wallet
+               FROM wallet_privacy_prefs
+               WHERE wallet = ANY($2) AND hide_online_presence"#,
         )
         .bind(group_id)
         .bind(wallets)

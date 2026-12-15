@@ -24,7 +24,7 @@ pub use attachment::Attachment;
 pub use conversation_report::ConversationReport;
 pub use group_aux::{
     ConversationPreferences, ConversationPreferencesPatch, GroupActivity, GroupReceiptsResponse,
-    LatestReaction, MemberReceipt, ReactionActivity, ReceiptStateResponse,
+    LatestReaction, MemberReceipt, ReactionActivity, ReceiptStateResponse, WalletPrivacyPrefs,
 };
 #[allow(unused_imports)]
 pub use membership::GroupMembership;

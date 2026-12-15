@@ -90,3 +90,10 @@ pub struct GroupActivity {
     /// Unix ms of the newest non-commit row (messages, system rows, reactions and other events).
     pub latest_activity_ms: Option<i64>,
 }
+
+/// Account-wide privacy switches (every chat, on top of each chat's own preferences).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalletPrivacyPrefs {
+    pub hide_online_presence: bool,
+    pub hide_read_receipts: bool,
+}

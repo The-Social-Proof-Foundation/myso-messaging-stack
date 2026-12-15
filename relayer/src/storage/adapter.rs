@@ -357,7 +357,20 @@ pub trait StorageAdapter: Send + Sync {
         mode: &str,
     ) -> StorageResult<Vec<String>>;
 
-    /// Wallets in a group that hide their online status (batched; missing → shown).
+    /// Account-wide privacy switches (missing → everything shown).
+    async fn get_wallet_privacy_prefs(
+        &self,
+        wallet: &str,
+    ) -> StorageResult<crate::models::WalletPrivacyPrefs>;
+
+    async fn set_wallet_privacy_prefs(
+        &self,
+        wallet: &str,
+        prefs: crate::models::WalletPrivacyPrefs,
+    ) -> StorageResult<()>;
+
+    /// Wallets in a group that hide their online status, per chat or account-wide (batched;
+    /// missing → shown).
     async fn list_hidden_presence(
         &self,
         group_id: &str,
