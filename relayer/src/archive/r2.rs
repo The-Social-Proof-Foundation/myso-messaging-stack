@@ -18,6 +18,16 @@ use super::types::{ArchiveBackend, ArchiveError, ArchiveItem, ArchiveResult, Arc
 pub trait ObjectStore: Send + Sync {
     async fn put_object(&self, key: &str, body: Vec<u8>) -> ArchiveResult<()>;
     async fn get_object(&self, key: &str) -> ArchiveResult<Vec<u8>>;
+
+    /// Bytes `start..=end` of the object.
+    async fn get_object_range(&self, key: &str, start: u64, end: u64) -> ArchiveResult<Vec<u8>> {
+        let bytes = self.get_object(key).await?;
+        let len = bytes.len() as u64;
+        if start > end || start >= len {
+            return Ok(Vec::new());
+        }
+        Ok(bytes[start as usize..=end.min(len - 1) as usize].to_vec())
+    }
 }
 
 pub struct R2ObjectStore {
@@ -78,6 +88,26 @@ impl ObjectStore for R2ObjectStore {
             .send()
             .await
             .map_err(|e| ArchiveError::RequestFailed(format!("R2 get: {e}")))?;
+        let bytes = out
+            .body
+            .collect()
+            .await
+            .map_err(|e| ArchiveError::RequestFailed(format!("R2 body: {e}")))?
+            .into_bytes()
+            .to_vec();
+        Ok(bytes)
+    }
+
+    async fn get_object_range(&self, key: &str, start: u64, end: u64) -> ArchiveResult<Vec<u8>> {
+        let out = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .range(format!("bytes={start}-{end}"))
+            .send()
+            .await
+            .map_err(|e| ArchiveError::RequestFailed(format!("R2 ranged get: {e}")))?;
         let bytes = out
             .body
             .collect()

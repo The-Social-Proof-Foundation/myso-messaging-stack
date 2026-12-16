@@ -1259,29 +1259,77 @@ pub async fn download_public_attachment(
         .attachment_store
         .as_ref()
         .ok_or_else(|| ApiError::Internal("attachment storage is not configured".into()))?;
-    let bytes = object_store
-        .get_object(&attachment_key(&attachment.group_id, &id))
-        .await
-        .map_err(|e| {
-            tracing::warn!("public attachment read failed id={id}: {e}");
-            not_found()
-        })?;
     let content_type = HeaderValue::from_str(&attachment.mime_type)
         .map_err(|_| ApiError::Internal("bad stored mime type".into()))?;
-    Ok((
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, content_type),
-            (header::CACHE_CONTROL, HeaderValue::from_static(ATTACHMENT_CACHE)),
-            (
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            ),
-            (header::CONTENT_DISPOSITION, HeaderValue::from_static("inline")),
-        ],
-        bytes,
-    )
-        .into_response())
+    let size = u64::try_from(attachment.size).unwrap_or(0);
+    let key = attachment_key(&attachment.group_id, &id);
+    let read_failed = |e| {
+        tracing::warn!("public attachment read failed id={id}: {e}");
+        not_found()
+    };
+    let common = [
+        (header::CONTENT_TYPE, content_type),
+        (header::CACHE_CONTROL, HeaderValue::from_static(ATTACHMENT_CACHE)),
+        (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+        (header::CONTENT_DISPOSITION, HeaderValue::from_static("inline")),
+        (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
+    ];
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| parse_byte_range(v, size));
+    match range {
+        None => {
+            let bytes = object_store.get_object(&key).await.map_err(read_failed)?;
+            Ok((StatusCode::OK, common, bytes).into_response())
+        }
+        Some(None) => Ok((
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            [
+                (header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes */{size}")).unwrap()),
+                (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
+            ],
+        )
+            .into_response()),
+        Some(Some((start, end))) => {
+            let bytes = object_store
+                .get_object_range(&key, start, end)
+                .await
+                .map_err(read_failed)?;
+            let content_range = HeaderValue::from_str(&format!("bytes {start}-{end}/{size}"))
+                .map_err(|_| ApiError::Internal("bad content range".into()))?;
+            Ok((
+                StatusCode::PARTIAL_CONTENT,
+                common,
+                [(header::CONTENT_RANGE, content_range)],
+                bytes,
+            )
+                .into_response())
+        }
+    }
+}
+
+/// A single `bytes=` range against an object of `size` bytes, as inclusive `(start, end)`.
+/// `None` when it can't be satisfied.
+fn parse_byte_range(value: &str, size: u64) -> Option<(u64, u64)> {
+    let spec = value.trim().strip_prefix("bytes=")?.trim();
+    if spec.contains(',') || size == 0 {
+        return None;
+    }
+    let (first, last) = spec.split_once('-')?;
+    let (first, last) = (first.trim(), last.trim());
+    let (start, end) = if first.is_empty() {
+        let suffix: u64 = last.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        (size.saturating_sub(suffix), size - 1)
+    } else {
+        let start: u64 = first.parse().ok()?;
+        let end = if last.is_empty() { size - 1 } else { last.parse::<u64>().ok()?.min(size - 1) };
+        (start, end)
+    };
+    (start <= end && start < size).then_some((start, end))
 }
 
 // === Reports ===
@@ -2546,6 +2594,27 @@ async fn run_public_socket(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn byte_ranges_parse_like_avplayer_asks() {
+        assert_eq!(parse_byte_range("bytes=0-1", 100), Some((0, 1)));
+        assert_eq!(parse_byte_range("bytes=10-", 100), Some((10, 99)));
+        assert_eq!(parse_byte_range("bytes=-20", 100), Some((80, 99)));
+        assert_eq!(parse_byte_range("bytes=50-500", 100), Some((50, 99)));
+        assert_eq!(parse_byte_range("bytes=100-", 100), None);
+        assert_eq!(parse_byte_range("bytes=5-2", 100), None);
+        assert_eq!(parse_byte_range("bytes=0-1,5-6", 100), None);
+        assert_eq!(parse_byte_range("items=0-1", 100), None);
+    }
+
+    #[tokio::test]
+    async fn memory_store_serves_ranges() {
+        use crate::archive::r2::{MemoryObjectStore, ObjectStore};
+        let store = MemoryObjectStore::new();
+        store.put_object("k", (0u8..10).collect()).await.unwrap();
+        assert_eq!(store.get_object_range("k", 2, 4).await.unwrap(), vec![2, 3, 4]);
+        assert_eq!(store.get_object_range("k", 8, 50).await.unwrap(), vec![8, 9]);
+    }
+
     use super::*;
 
     #[tokio::test]
