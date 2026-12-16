@@ -18,9 +18,50 @@ pub const AVATAR_URL_KEY: &str = "avatar_url";
 pub const RULES_KEY: &str = "rules";
 pub const LINK_ALLOWLIST_KEY: &str = "link_allowlist";
 
+/// Trending: each message adds 1 to a group's activity, halving every this many hours...
+const TRENDING_HALF_LIFE_HOURS: f64 = 6.0;
+/// ...plus this much per distinct member who posted within the window below.
+const TRENDING_ACTIVE_MEMBER_WEIGHT: f64 = 3.0;
+const TRENDING_ACTIVE_MEMBER_WINDOW_HOURS: i64 = 24;
+/// Messages read back at startup to rebuild activity.
+const TRENDING_SEED_LIMIT: i64 = 50_000;
+
+#[derive(Debug, Clone, Default)]
+struct GroupActivity {
+    score: f64,
+    scored_at: Option<DateTime<Utc>>,
+    posters: HashMap<String, DateTime<Utc>>,
+}
+
+impl GroupActivity {
+    fn decayed(&self, now: DateTime<Utc>) -> f64 {
+        let Some(at) = self.scored_at else { return 0.0 };
+        let hours = (now - at).num_milliseconds().max(0) as f64 / 3_600_000.0;
+        self.score * 0.5f64.powf(hours / TRENDING_HALF_LIFE_HOURS)
+    }
+
+    fn record(&mut self, sender: &str, at: DateTime<Utc>) {
+        let reference = self.scored_at.map_or(at, |prev| prev.max(at));
+        self.score = self.decayed(reference) + 0.5f64.powf(
+            (reference - at).num_milliseconds().max(0) as f64 / 3_600_000.0 / TRENDING_HALF_LIFE_HOURS,
+        );
+        self.scored_at = Some(reference);
+        let seen = self.posters.entry(sender.to_ascii_lowercase()).or_insert(at);
+        *seen = (*seen).max(at);
+        let cutoff = reference - chrono::Duration::hours(TRENDING_ACTIVE_MEMBER_WINDOW_HOURS);
+        self.posters.retain(|_, last| *last > cutoff);
+    }
+
+    fn trending_score(&self, now: DateTime<Utc>) -> f64 {
+        let cutoff = now - chrono::Duration::hours(TRENDING_ACTIVE_MEMBER_WINDOW_HOURS);
+        let active = self.posters.values().filter(|at| **at > cutoff).count() as f64;
+        self.decayed(now) + TRENDING_ACTIVE_MEMBER_WEIGHT * active
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscoverySort {
-    /// Most recent message first.
+    /// Recent message activity and members posting lately; newest message breaks ties.
     Trending,
     Members,
     New,
@@ -40,6 +81,7 @@ impl DiscoverySort {
 pub struct PublicGroupRegistry {
     store: Arc<dyn PublicGroupStore>,
     groups: RwLock<HashMap<String, PublicGroup>>,
+    activity: RwLock<HashMap<String, GroupActivity>>,
 }
 
 impl PublicGroupRegistry {
@@ -47,6 +89,7 @@ impl PublicGroupRegistry {
         Self {
             store,
             groups: RwLock::new(HashMap::new()),
+            activity: RwLock::new(HashMap::new()),
         }
     }
 
@@ -59,6 +102,20 @@ impl PublicGroupRegistry {
         let mut groups = self.groups.write().expect("public group registry poisoned");
         for row in rows {
             groups.insert(row.group_id.to_ascii_lowercase(), row);
+        }
+        drop(groups);
+        let since = Utc::now() - chrono::Duration::hours(TRENDING_ACTIVE_MEMBER_WINDOW_HOURS);
+        match self.store.recent_activity(since, TRENDING_SEED_LIMIT).await {
+            Ok(recent) => {
+                let mut activity = self.activity.write().expect("public group activity poisoned");
+                for (group_id, sender, at) in recent {
+                    activity
+                        .entry(group_id.to_ascii_lowercase())
+                        .or_default()
+                        .record(&sender, at);
+                }
+            }
+            Err(e) => warn!("public group activity seed failed: {e}"),
         }
         Ok(())
     }
@@ -115,11 +172,21 @@ impl PublicGroupRegistry {
             .cloned()
             .collect();
         match sort {
-            DiscoverySort::Trending => rows.sort_by(|a, b| {
-                b.last_message_at
-                    .cmp(&a.last_message_at)
-                    .then(b.member_count.cmp(&a.member_count))
-            }),
+            DiscoverySort::Trending => {
+                let now = Utc::now();
+                let activity = self.activity.read().expect("public group activity poisoned");
+                let score = |g: &PublicGroup| {
+                    activity
+                        .get(&g.group_id.to_ascii_lowercase())
+                        .map_or(0.0, |a| a.trending_score(now))
+                };
+                rows.sort_by(|a, b| {
+                    score(b)
+                        .total_cmp(&score(a))
+                        .then(b.last_message_at.cmp(&a.last_message_at))
+                        .then(b.member_count.cmp(&a.member_count))
+                })
+            }
             DiscoverySort::Members => rows.sort_by(|a, b| {
                 b.member_count
                     .cmp(&a.member_count)
@@ -142,8 +209,59 @@ impl PublicGroupRegistry {
             .collect()
     }
 
+    /// Visible groups any of `connections` belongs to, most connections first (then trending),
+    /// leaving out groups `viewer` is already in. Each comes with its connection count.
+    pub fn suggested(
+        &self,
+        viewer: Option<&str>,
+        connections: &[String],
+        groups_for_member: impl Fn(&str) -> Vec<String>,
+        limit: usize,
+    ) -> Vec<(PublicGroup, usize)> {
+        let joined: HashSet<String> = viewer
+            .map(|v| groups_for_member(v).into_iter().map(|g| g.to_ascii_lowercase()).collect())
+            .unwrap_or_default();
+        let mut mutuals: HashMap<String, usize> = HashMap::new();
+        let mut seen = HashSet::new();
+        for connection in connections {
+            let connection = connection.to_ascii_lowercase();
+            if !seen.insert(connection.clone()) || viewer.is_some_and(|v| v.eq_ignore_ascii_case(&connection)) {
+                continue;
+            }
+            for group_id in groups_for_member(&connection) {
+                *mutuals.entry(group_id.to_ascii_lowercase()).or_default() += 1;
+            }
+        }
+        let now = Utc::now();
+        let activity = self.activity.read().expect("public group activity poisoned");
+        let groups = self.groups.read().expect("public group registry poisoned");
+        let mut rows: Vec<(PublicGroup, usize, f64)> = mutuals
+            .into_iter()
+            .filter(|(id, _)| !joined.contains(id))
+            .filter_map(|(id, count)| {
+                let group = groups.get(&id)?;
+                (!group.hidden && !group.is_taken_down()).then(|| {
+                    let score = activity.get(&id).map_or(0.0, |a| a.trending_score(now));
+                    (group.clone(), count, score)
+                })
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then(b.2.total_cmp(&a.2))
+                .then(b.0.member_count.cmp(&a.0.member_count))
+        });
+        rows.into_iter().take(limit).map(|(g, count, _)| (g, count)).collect()
+    }
+
     /// Records a stored message so discovery ordering stays current without a reload.
-    pub fn note_message(&self, group_id: &str, seq: i64, at: DateTime<Utc>) {
+    pub fn note_message(&self, group_id: &str, seq: i64, at: DateTime<Utc>, sender: &str) {
+        self.activity
+            .write()
+            .expect("public group activity poisoned")
+            .entry(group_id.to_ascii_lowercase())
+            .or_default()
+            .record(sender, at);
         let mut groups = self.groups.write().expect("public group registry poisoned");
         if let Some(group) = groups.get_mut(&group_id.to_ascii_lowercase()) {
             group.last_order = group.last_order.max(seq);
@@ -477,6 +595,47 @@ mod tests {
         assert!(!times.contains_key("0xbob"));
     }
 
+    #[test]
+    fn trending_weighs_recent_activity_and_active_members() {
+        let r = registry();
+        let now = Utc::now();
+        for id in ["0xbusy", "0xquiet", "0xstale"] {
+            r.insert_for_tests(PublicGroup::new(id.into(), "u".into(), "0xa".into(), id.into(), now));
+        }
+        for (i, sender) in ["0x1", "0x2", "0x3"].iter().enumerate() {
+            r.note_message("0xbusy", i as i64 + 1, now - chrono::Duration::minutes(30), sender);
+        }
+        r.note_message("0xstale", 1, now - chrono::Duration::hours(40), "0x1");
+        r.note_message("0xquiet", 1, now - chrono::Duration::minutes(5), "0x9");
+        let (page, _) = r.list(None, DiscoverySort::Trending, 0, 10);
+        let order: Vec<&str> = page.iter().map(|g| g.group_id.as_str()).collect();
+        assert_eq!(order, vec!["0xbusy", "0xquiet", "0xstale"]);
+    }
+
+    #[test]
+    fn suggestions_rank_by_connections_and_skip_joined_groups() {
+        let r = registry();
+        let now = Utc::now();
+        for id in ["0xa", "0xb", "0xc", "0xhidden"] {
+            let mut g = PublicGroup::new(id.into(), "u".into(), "0xz".into(), id.into(), now);
+            g.hidden = id == "0xhidden";
+            r.insert_for_tests(g);
+        }
+        let member_of = |wallet: &str| -> Vec<String> {
+            match wallet {
+                "0xf1" => vec!["0xa".into(), "0xb".into(), "0xhidden".into()],
+                "0xf2" => vec!["0xb".into()],
+                "0xme" => vec!["0xc".into()],
+                "0xf3" => vec!["0xc".into()],
+                _ => vec![],
+            }
+        };
+        let connections: Vec<String> = ["0xf1", "0xf2", "0xf3", "0xF1"].iter().map(|s| s.to_string()).collect();
+        let found = r.suggested(Some("0xme"), &connections, member_of, 10);
+        let ranked: Vec<(&str, usize)> = found.iter().map(|(g, n)| (g.group_id.as_str(), *n)).collect();
+        assert_eq!(ranked, vec![("0xb", 2), ("0xa", 1)]);
+    }
+
     #[tokio::test]
     async fn private_group_events_are_ignored() {
         let r = registry();
@@ -550,7 +709,7 @@ mod tests {
         assert_eq!(page[0].group_id, "0x1");
         assert_eq!(next, None);
 
-        r.note_message("0x1", 3, now);
+        r.note_message("0x1", 3, now, "0xa");
         let (page, _) = r.list(None, DiscoverySort::Trending, 0, 10);
         assert_eq!(page[0].group_id, "0x1");
     }

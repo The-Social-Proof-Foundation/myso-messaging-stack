@@ -463,6 +463,10 @@ pub fn build_router(app_state: AppState, auth_state: AuthState, config: &Config)
         let public_reads = Router::new()
             .route("/v1/public-groups", get(public_groups::list_public_groups))
             .route(
+                "/v1/public-groups/suggested",
+                post(public_groups::suggested_public_groups),
+            )
+            .route(
                 "/v1/public-groups/by-handle/:handle",
                 get(public_groups::get_public_group_by_handle),
             )

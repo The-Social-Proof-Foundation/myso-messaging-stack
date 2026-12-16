@@ -365,6 +365,13 @@ async fn addressed_count_covers_mentions_and_replies() {
     assert_eq!(store.count_addressed_after(&group, "0xbob", 2, 100, &[]).await.unwrap(), 1);
     assert_eq!(store.count_addressed_after(&group, "0xbob", 0, 1, &[]).await.unwrap(), 1);
     assert_eq!(store.count_addressed_after(&group, "0xalice", 0, 100, &[]).await.unwrap(), 0);
+    let recent = store
+        .recent_activity(chrono::Utc::now() - chrono::Duration::hours(1), 100)
+        .await
+        .unwrap();
+    let ours: Vec<_> = recent.iter().filter(|(g, _, _)| g == &group).collect();
+    assert_eq!(ours.len(), 4);
+    assert!(ours.windows(2).all(|w| w[0].2 <= w[1].2));
     let blocked = vec!["0xalice".to_string()];
     assert_eq!(store.count_addressed_after(&group, "0xbob", 0, 100, &blocked).await.unwrap(), 0);
 

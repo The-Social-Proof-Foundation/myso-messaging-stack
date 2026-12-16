@@ -38,6 +38,14 @@ pub struct PublicInsert {
 pub trait PublicGroupStore: Send + Sync {
     async fn load_groups(&self) -> StorageResult<Vec<PublicGroup>>;
 
+    /// `(group_id, sender, created_at)` of visible messages since `since`, oldest first, up to
+    /// `limit` rows: seeds discovery's activity ranking after a restart.
+    async fn recent_activity(
+        &self,
+        since: DateTime<Utc>,
+        limit: i64,
+    ) -> StorageResult<Vec<(String, String, DateTime<Utc>)>>;
+
     /// Inserts or replaces a group's chain-mirrored fields. `last_order`, `last_message_at` and
     /// `created_at` of an existing row are kept.
     async fn upsert_group(&self, group: &PublicGroup) -> StorageResult<()>;
@@ -214,6 +222,23 @@ impl PublicGroupStore for InMemoryPublicGroupStore {
     async fn load_groups(&self) -> StorageResult<Vec<PublicGroup>> {
         let state = self.state.read().map_err(poisoned)?;
         Ok(state.groups.values().cloned().collect())
+    }
+
+    async fn recent_activity(
+        &self,
+        since: DateTime<Utc>,
+        limit: i64,
+    ) -> StorageResult<Vec<(String, String, DateTime<Utc>)>> {
+        let state = self.state.read().map_err(poisoned)?;
+        let mut rows: Vec<(String, String, DateTime<Utc>)> = state
+            .messages
+            .values()
+            .filter(|m| m.created_at > since && m.deleted_at.is_none() && m.hidden_at.is_none())
+            .map(|m| (m.group_id.clone(), m.sender.clone(), m.created_at))
+            .collect();
+        rows.sort_by_key(|r| r.2);
+        rows.truncate(limit.max(0) as usize);
+        Ok(rows)
     }
 
     async fn upsert_group(&self, group: &PublicGroup) -> StorageResult<()> {
@@ -725,6 +750,23 @@ impl PublicGroupStore for PostgresPublicGroupStore {
         .await
         .map_err(op_failed)?;
         Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    async fn recent_activity(
+        &self,
+        since: DateTime<Utc>,
+        limit: i64,
+    ) -> StorageResult<Vec<(String, String, DateTime<Utc>)>> {
+        sqlx::query_as(
+            "SELECT group_id, sender, created_at FROM public_messages \
+             WHERE created_at > $1 AND deleted_at IS NULL AND hidden_at IS NULL \
+             ORDER BY created_at LIMIT $2",
+        )
+        .bind(since)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(op_failed)
     }
 
     async fn upsert_group(&self, group: &PublicGroup) -> StorageResult<()> {

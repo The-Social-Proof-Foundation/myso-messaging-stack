@@ -152,6 +152,7 @@ impl PgListenerService {
                                     &message.group_id,
                                     message.seq,
                                     message.created_at,
+                                    &message.sender,
                                 );
                             }
                             let mut wire = PublicMessageResponse::from(message);

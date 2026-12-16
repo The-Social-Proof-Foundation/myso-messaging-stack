@@ -614,7 +614,7 @@ pub async fn create_public_message(
     let stored = inserted.message;
     state
         .public_groups
-        .note_message(&group_id, stored.seq, stored.created_at);
+        .note_message(&group_id, stored.seq, stored.created_at, &stored.sender);
     submit_scan(&state, &stored);
     let wire = PublicMessageResponse::from(stored);
     // Postgres fans out through NOTIFY (every instance, this one included).
@@ -1913,6 +1913,67 @@ pub async fn list_public_groups(
     Ok(cached(DiscoveryResponse {
         groups: groups.into_iter().map(Into::into).collect(),
         next_cursor,
+    }))
+}
+
+/// Most connections one suggestions request ranks against.
+const SUGGESTED_CONNECTIONS_MAX: usize = 200;
+const SUGGESTED_DEFAULT: usize = 10;
+
+#[derive(Debug, Deserialize)]
+pub struct SuggestedQuery {
+    /// Groups this wallet already belongs to are left out.
+    pub viewer: Option<String>,
+    /// Wallets the viewer is connected to (follows), most relevant first.
+    #[serde(default)]
+    pub connections: Vec<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SuggestedGroupResponse {
+    #[serde(flatten)]
+    pub group: PublicGroupResponse,
+    /// How many of the given connections are members.
+    pub mutual_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SuggestedResponse {
+    pub groups: Vec<SuggestedGroupResponse>,
+}
+
+/// POST /v1/public-groups/suggested `{viewer, connections, limit}` — public groups the viewer's
+/// connections are in, most connections first.
+pub async fn suggested_public_groups(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(q): Json<SuggestedQuery>,
+) -> Result<Json<SuggestedResponse>, ApiError> {
+    check_ip(&state, &headers, IpBucket::Discovery).await?;
+    let viewer = q.viewer.as_deref().and_then(normalize_address);
+    let connections: Vec<String> = q
+        .connections
+        .iter()
+        .filter_map(|c| normalize_address(c))
+        .take(SUGGESTED_CONNECTIONS_MAX)
+        .collect();
+    let limit = q.limit.unwrap_or(SUGGESTED_DEFAULT).clamp(1, PAGE_MAX as usize);
+    let membership = state.membership_store.clone();
+    let groups = state.public_groups.suggested(
+        viewer.as_deref(),
+        &connections,
+        |wallet| membership.groups_for_member(wallet),
+        limit,
+    );
+    Ok(Json(SuggestedResponse {
+        groups: groups
+            .into_iter()
+            .map(|(group, mutual_count)| SuggestedGroupResponse {
+                group: group.into(),
+                mutual_count,
+            })
+            .collect(),
     }))
 }
 
