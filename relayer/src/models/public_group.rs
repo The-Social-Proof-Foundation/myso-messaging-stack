@@ -117,6 +117,9 @@ pub struct PublicAttachment {
     pub hash: String,
     pub message_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
+    /// Pixel size the uploader reported (photos and videos); not covered by the signature.
+    pub width: Option<i32>,
+    pub height: Option<i32>,
 }
 
 impl PublicAttachment {
@@ -126,6 +129,8 @@ impl PublicAttachment {
             mime_type: self.mime_type.clone(),
             size: self.size,
             hash: self.hash.clone(),
+            width: self.width,
+            height: self.height,
         }
     }
 }
@@ -160,6 +165,10 @@ pub struct PublicAttachmentRef {
     pub mime_type: String,
     pub size: i64,
     pub hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<i32>,
 }
 
 pub const REPORT_OPEN: &str = "open";

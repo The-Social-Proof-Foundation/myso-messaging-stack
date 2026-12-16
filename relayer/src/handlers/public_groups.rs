@@ -1141,6 +1141,22 @@ pub struct UploadPublicAttachmentRequest {
     pub mime_type: String,
     /// Base64 (standard) file bytes.
     pub data: String,
+    /// Pixel size of a photo or video, so viewers can size its bubble before it loads.
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+}
+
+/// Largest side a reported media size may claim.
+const MEDIA_DIMENSION_MAX: i32 = 16_384;
+
+/// Both sides in range, or neither: a half or absurd size is dropped rather than rejected.
+fn media_dimensions(width: Option<i32>, height: Option<i32>) -> (Option<i32>, Option<i32>) {
+    match (width, height) {
+        (Some(w), Some(h)) if (1..=MEDIA_DIMENSION_MAX).contains(&w) && (1..=MEDIA_DIMENSION_MAX).contains(&h) => {
+            (Some(w), Some(h))
+        }
+        _ => (None, None),
+    }
 }
 
 /// POST /v1/public-attachments (signed `{group_id, sender_address, timestamp, mime_type, data}`)
@@ -1179,7 +1195,14 @@ pub async fn upload_public_attachment(
     if bytes.len() > cap {
         return Err(ApiError::PayloadTooLarge(format!("{mime_type} is limited to {cap} bytes")));
     }
+    let (width, height) = if mime_type.starts_with("image/") || mime_type.starts_with("video/") {
+        media_dimensions(req.width, req.height)
+    } else {
+        (None, None)
+    };
     let attachment = PublicAttachment {
+        width,
+        height,
         id: Uuid::new_v4(),
         group_id: group.group_id.clone(),
         uploader: auth.sender_address.clone(),
@@ -2776,6 +2799,8 @@ mod tests {
             mime_type: "image/png".into(),
             size: 10,
             hash: "ef".into(),
+            width: None,
+            height: None,
         }];
         let group = format!("0x{}", "ab".repeat(32));
         let post = format!("0x{}", "cd".repeat(32));
@@ -2884,6 +2909,8 @@ mod tests {
             mime_type: "image/png".into(),
             size: 10,
             hash: "ab".into(),
+            width: Some(1080),
+            height: Some(1920),
         };
         let b = PublicAttachmentRef { size: 11, ..a.clone() };
         let fields = |attachments| CanonicalFields {
@@ -2902,6 +2929,39 @@ mod tests {
         let ab = canonical_v3(&fields(&one));
         assert!(ab.contains(&format!("{};image/png;10;ab,{};image/png;11;ab", Uuid::nil(), Uuid::nil())));
         assert_ne!(ab, canonical_v3(&fields(&other)));
+        let unsized_refs = [
+            PublicAttachmentRef { width: None, height: None, ..one[0].clone() },
+            PublicAttachmentRef { width: None, height: None, ..one[1].clone() },
+        ];
+        assert_eq!(ab, canonical_v3(&fields(&unsized_refs)));
+    }
+
+    #[test]
+    fn media_dimensions_need_both_sides_in_range() {
+        assert_eq!(media_dimensions(Some(1080), Some(1920)), (Some(1080), Some(1920)));
+        assert_eq!(media_dimensions(Some(1080), None), (None, None));
+        assert_eq!(media_dimensions(Some(0), Some(10)), (None, None));
+        assert_eq!(media_dimensions(Some(MEDIA_DIMENSION_MAX + 1), Some(10)), (None, None));
+    }
+
+    #[test]
+    fn attachment_refs_without_size_keep_the_old_json() {
+        let r = PublicAttachmentRef {
+            id: Uuid::nil(),
+            mime_type: "image/png".into(),
+            size: 10,
+            hash: "ab".into(),
+            width: None,
+            height: None,
+        };
+        let json = serde_json::to_value(&r).unwrap();
+        assert!(json.get("width").is_none());
+        let old: PublicAttachmentRef = serde_json::from_str(&format!(
+            r#"{{"id":"{}","mime_type":"image/png","size":10,"hash":"ab"}}"#,
+            Uuid::nil()
+        ))
+        .unwrap();
+        assert_eq!(old, r);
     }
 
     #[test]

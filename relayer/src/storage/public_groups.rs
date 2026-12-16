@@ -721,7 +721,7 @@ const MESSAGE_COLUMNS: &str = "id, group_id, seq, sender, kind, text, shared_pos
     hidden_at, attachments";
 
 const ATTACHMENT_COLUMNS: &str =
-    "id, group_id, uploader, mime_type, size, hash, message_id, created_at";
+    "id, group_id, uploader, mime_type, size, hash, message_id, created_at, width, height";
 
 const REPORT_COLUMNS: &str =
     "id, group_id, message_id, reporter, reason, note, status, created_at, resolved_at";
@@ -821,7 +821,7 @@ impl PublicGroupStore for PostgresPublicGroupStore {
     async fn insert_attachment(&self, a: PublicAttachment) -> StorageResult<()> {
         sqlx::query(&format!(
             "INSERT INTO public_attachments ({ATTACHMENT_COLUMNS}) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"
         ))
         .bind(a.id)
         .bind(&a.group_id)
@@ -831,6 +831,8 @@ impl PublicGroupStore for PostgresPublicGroupStore {
         .bind(&a.hash)
         .bind(a.message_id)
         .bind(a.created_at)
+        .bind(a.width)
+        .bind(a.height)
         .execute(&self.pool)
         .await
         .map_err(op_failed)?;
@@ -854,6 +856,8 @@ impl PublicGroupStore for PostgresPublicGroupStore {
             hash: r.hash,
             message_id: r.message_id,
             created_at: r.created_at,
+            width: r.width,
+            height: r.height,
         }))
     }
 
@@ -1478,6 +1482,8 @@ struct PublicAttachmentRow {
     hash: String,
     message_id: Option<Uuid>,
     created_at: DateTime<Utc>,
+    width: Option<i32>,
+    height: Option<i32>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -1723,6 +1729,8 @@ mod tests {
             mime_type: mime.to_string(),
             size: 10,
             hash: "h".to_string(),
+            width: None,
+            height: None,
         }
     }
 

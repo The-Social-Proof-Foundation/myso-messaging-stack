@@ -317,6 +317,8 @@ async fn attachments_link_to_their_message() {
         hash: "ab".into(),
         message_id: None,
         created_at: Utc::now(),
+        width: Some(1080),
+        height: Some(1920),
     };
     store.insert_attachment(attachment.clone()).await.unwrap();
     let mut msg = message(&group, "0xalice", "att");
@@ -325,6 +327,7 @@ async fn attachments_link_to_their_message() {
 
     let linked = store.get_attachment(attachment.id).await.unwrap().unwrap();
     assert_eq!(linked.message_id, Some(stored.id));
+    assert_eq!((linked.width, linked.height), (Some(1080), Some(1920)));
     let read = store.get_message(stored.id).await.unwrap().unwrap();
     assert_eq!(read.attachments, vec![attachment.to_ref()]);
 }
