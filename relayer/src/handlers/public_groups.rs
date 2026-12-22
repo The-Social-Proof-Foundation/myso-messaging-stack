@@ -2379,11 +2379,8 @@ pub async fn get_public_addressed_count(
     Ok(Json(serde_json::json!({ "group_id": group.group_id, "count": count })))
 }
 
-/// Counted no further: clients show 99+.
 const UNREAD_COUNT_CAP: i64 = 100;
 
-/// GET /v1/public-groups/:group_id/unread/:address?after_order= — messages from others after the
-/// wallet's read position, without membership lines (joins never badge).
 pub async fn get_public_unread_count(
     State(state): State<AppState>,
     headers: HeaderMap,

@@ -313,8 +313,7 @@ impl PublicGroupRegistry {
 
     /// Applies a chain event. Events for groups that aren't public (handles, names, admin
     /// grants on private groups) are ignored. `member_count` is called for bans, which don't
-    /// carry a count. Joins, leaves and bans also write a membership line keyed by
-    /// `event_key` (`{tx_digest}:{event_index}`), returned when newly stored.
+    /// carry a count.
     pub async fn apply(
         &self,
         event: &PublicGroupChainEvent,
@@ -390,7 +389,6 @@ impl PublicGroupRegistry {
         }
     }
 
-    /// Advances the cached `last_order` past a membership line (no activity, no `last_message_at`).
     fn note_order(&self, group_id: &str, seq: i64) {
         let mut groups = self.groups.write().expect("public group registry poisoned");
         if let Some(group) = groups.get_mut(&group_id.to_ascii_lowercase()) {

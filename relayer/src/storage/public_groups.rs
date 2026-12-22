@@ -62,9 +62,6 @@ pub trait PublicGroupStore: Send + Sync {
         signature: PublicMessageSignature,
     ) -> StorageResult<PublicInsert>;
 
-    /// Stores a membership line (`PublicMessage::system`): assigns the next `seq` without
-    /// touching `last_message_at`, so it never reorders discovery or the inbox. Idempotent on
-    /// `(group, sender, nonce)`.
     async fn insert_system_message(&self, message: PublicMessage) -> StorageResult<PublicInsert>;
 
     async fn get_message(&self, id: Uuid) -> StorageResult<Option<PublicMessage>>;
@@ -102,8 +99,6 @@ pub trait PublicGroupStore: Send + Sync {
         exclude_senders: &[String],
     ) -> StorageResult<i64>;
 
-    /// Visible messages after `after_seq` from someone else, membership lines excluded; counts
-    /// up to `cap`.
     async fn count_unread_after(
         &self,
         group_id: &str,

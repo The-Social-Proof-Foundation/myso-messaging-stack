@@ -8,8 +8,6 @@ pub const JOIN_MODE_OPEN: i16 = 0;
 pub const POSTING_ALL_MEMBERS: i16 = 0;
 pub const POSTING_ADMINS_ONLY: i16 = 1;
 
-/// Relayer-written history lines for chain membership changes. Never posted by clients, never
-/// pushed, and never counted as unread or as discovery activity.
 pub const PUBLIC_KIND_MEMBER_JOINED: &str = "member_joined";
 pub const PUBLIC_KIND_MEMBER_LEFT: &str = "member_left";
 pub const PUBLIC_KIND_MEMBER_REMOVED: &str = "member_removed";
@@ -121,7 +119,6 @@ impl PublicMessage {
         PUBLIC_SYSTEM_KINDS.contains(&self.kind.as_str())
     }
 
-    /// A membership line: `sender` is the member, `nonce` the chain event key (idempotent).
     pub fn system(
         group_id: &str,
         member: &str,
