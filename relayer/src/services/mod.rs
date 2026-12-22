@@ -6,6 +6,7 @@
 
 pub mod account_age;
 pub mod agent_group_detector;
+pub mod geoip;
 pub mod mls_store;
 pub mod attribution_verify;
 pub mod begin_chat_notify;

@@ -25,6 +25,16 @@ WORKDIR /app
 
 COPY --from=builder /app/relayer/target/release/messaging-relayer ./messaging-relayer
 
+# City database for the "Devices" list (DB-IP City Lite, CC BY 4.0, published monthly). Optional: if
+# the download fails the relayer runs the same, without device locations.
+RUN mkdir -p geoip && for month in "$(date +%Y-%m)" "$(date -d "$(date +%Y-%m-15) -1 month" +%Y-%m)"; do \
+      curl -fsSL --max-time 180 -o /tmp/city.mmdb.gz \
+        "https://download.db-ip.com/free/dbip-city-lite-$month.mmdb.gz" \
+      && gunzip -c /tmp/city.mmdb.gz > geoip/city.mmdb && break; \
+      rm -f geoip/city.mmdb; \
+    done; rm -f /tmp/city.mmdb.gz
+ENV GEOIP_DB_PATH=/app/geoip/city.mmdb
+
 EXPOSE 3000
 
 # Match runtime PORT; $$ becomes $ in HEALTHCHECK CMD so sh expands PORT at probe time.

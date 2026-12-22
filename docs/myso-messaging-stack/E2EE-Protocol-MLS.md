@@ -204,6 +204,11 @@ move the epoch), in every chat group and in its self-group. The next member to a
 device also calls `DELETE /v1/mls/devices/:device_id` (the signature binds the device id) so its
 unclaimed KeyPackages can't be used to re-add it.
 
+**Devices list.** `GET /v1/mls/devices` adds display details to the self-group's devices: last
+activity, model and OS version (sent by the device as `X-Device-Model` / `X-Device-OS`) and an
+approximate city and country. The relayer looks the place up from the request address in a local
+database (`GEOIP_DB_PATH`) and stores only the result, never the address. Logout deletes the row.
+
 **Self-group membership.** On every self-group sync a device removes leaves that aren't verifiably
 its own wallet's devices, commits pending logouts, and only sends history when every other device
 verified. The first device claims epoch 0 with a commit, so two first devices can't both create it.

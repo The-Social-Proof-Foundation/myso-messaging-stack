@@ -56,6 +56,9 @@ hmac = "0.12"
 sha2 = "0.10"
 subtle = "2"
 
+# Approximate city of a signed-in device from a local database (`GEOIP_DB_PATH`).
+maxminddb = { version = "0.34", features = ["mmap"] }
+
 # Apple Push Notification service (HTTP/2 + JWT)
 a2 = "0.10"
 

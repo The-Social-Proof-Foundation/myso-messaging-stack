@@ -2,6 +2,7 @@
 //! it never holds group secrets. See docs/myso-messaging-stack/E2EE-Protocol-MLS.md.
 
 use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
 use axum::{Extension, Json};
 use serde::Deserialize;
 
@@ -10,10 +11,34 @@ use crate::auth::request_sender::{parse_request_key, verify_request_sender_or_al
 use crate::auth::signature::strip_hex_prefix;
 use crate::auth::AuthContext;
 use crate::handlers::messages::error::ApiError;
+use crate::handlers::public_groups::client_ip;
+use crate::services::geoip;
+use crate::services::mls_store::DeviceInfo;
 use crate::state::AppState;
 
 const MAX_UPLOAD: usize = 50;
 const MAX_CLAIM_WALLETS: usize = 64;
+const MAX_DEVICE_INFO_LEN: usize = 48;
+
+/// The calling device as shown in its owner's "Devices" list: `X-Device-Model` / `X-Device-OS` as
+/// sent, plus the approximate place of its address (looked up here; the address isn't kept).
+fn device_info(headers: &HeaderMap) -> DeviceInfo {
+    let text = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && v.len() <= MAX_DEVICE_INFO_LEN)
+            .map(str::to_string)
+    };
+    let place = geoip::lookup(&client_ip(headers));
+    DeviceInfo {
+        model: text("x-device-model"),
+        os_version: text("x-device-os"),
+        city: place.as_ref().and_then(|p| p.city.clone()),
+        country: place.map(|p| p.country),
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct PutKeyPackagesBody {
@@ -82,6 +107,7 @@ async fn verify_certificate(cert: &myso_mls::DeviceCertificate, wallet: &str) ->
 pub async fn put_key_packages(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    headers: HeaderMap,
     Json(body): Json<PutKeyPackagesBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if !body.sender_address.eq_ignore_ascii_case(&auth.sender_address) {
@@ -113,7 +139,10 @@ pub async fn put_key_packages(
         .put_key_packages(&auth.sender_address.to_ascii_lowercase(), body.device_id.trim(), &packages)
         .await
         .map_err(|e| ApiError::Internal(format!("key package store: {e}")))?;
-    let _ = state.mls.touch_device(&auth.sender_address.to_ascii_lowercase(), body.device_id.trim()).await;
+    let _ = state
+        .mls
+        .touch_device(&auth.sender_address.to_ascii_lowercase(), body.device_id.trim(), &device_info(&headers))
+        .await;
     Ok(Json(serde_json::json!({ "ok": true, "stored": packages.len() })))
 }
 
@@ -183,6 +212,7 @@ pub async fn take_welcomes(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Query(query): Query<WelcomesQuery>,
+    headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let wallet = auth.sender_address.to_ascii_lowercase();
     let device_id = query.device_id.trim();
@@ -193,7 +223,7 @@ pub async fn take_welcomes(
         .map_err(|e| ApiError::Internal(format!("welcome fetch: {e}")))?;
     // Every device polls this on open and on demand: it doubles as "last active".
     if !device_id.is_empty() && device_id.len() <= 128 {
-        let _ = state.mls.touch_device(&wallet, device_id).await;
+        let _ = state.mls.touch_device(&wallet, device_id, &device_info(&headers)).await;
     }
     let items: Vec<_> = items
         .into_iter()
@@ -202,8 +232,8 @@ pub async fn take_welcomes(
     Ok(Json(serde_json::json!({ "items": items })))
 }
 
-/// `GET /v1/mls/devices` — the caller's devices and when each was last active (unix ms). Only
-/// timestamps: clients take the device list itself from their MLS self-group.
+/// `GET /v1/mls/devices` — the caller's devices: when each was last active (unix ms), its model,
+/// OS version and approximate place (null when unknown). Display only: clients take the device list itself from their MLS self-group.
 pub async fn list_devices(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -217,6 +247,7 @@ pub async fn list_devices(
         .into_iter()
         .map(|d| serde_json::json!({
             "device_id": d.device_id, "first_seen_ms": d.first_seen_ms, "last_seen_ms": d.last_seen_ms,
+            "model": d.info.model, "os_version": d.info.os_version, "city": d.info.city, "country": d.info.country,
         }))
         .collect();
     Ok(Json(serde_json::json!({ "items": items })))

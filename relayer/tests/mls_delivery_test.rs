@@ -178,6 +178,16 @@ async fn put_signed(app: &Router, wallet: &Wallet, uri: &str, mut body: Value) -
 }
 
 async fn get_signed(app: &Router, wallet: &Wallet, uri: &str, group: Option<&str>) -> (StatusCode, Value) {
+    get_signed_with(app, wallet, uri, group, &[]).await
+}
+
+async fn get_signed_with(
+    app: &Router,
+    wallet: &Wallet,
+    uri: &str,
+    group: Option<&str>,
+    extra: &[(&str, &str)],
+) -> (StatusCode, Value) {
     let ts = chrono::Utc::now().timestamp();
     let canonical = match group {
         Some(g) => format!("{ts}:{}:{g}", wallet.address),
@@ -192,6 +202,9 @@ async fn get_signed(app: &Router, wallet: &Wallet, uri: &str, group: Option<&str
         .header("x-timestamp", ts.to_string());
     if let Some(g) = group {
         builder = builder.header("x-group-id", g);
+    }
+    for (name, value) in extra {
+        builder = builder.header(*name, *value);
     }
     send(app, builder.body(Body::empty()).unwrap()).await
 }
@@ -385,6 +398,23 @@ async fn devices_report_last_activity_per_wallet() {
     ids.sort();
     assert_eq!(ids, vec!["alice-laptop", "alice-phone"], "only the caller's devices");
     assert!(body["items"][0]["last_seen_ms"].as_i64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn devices_report_model_and_os_version() {
+    let alice = Wallet::new(7);
+    let app = app(&[&alice.address]);
+    let long = "x".repeat(200);
+    let uri = "/v1/mls/welcomes?device_id=alice-phone";
+    get_signed_with(&app, &alice, uri, None, &[("x-device-model", "iPhone18,1"), ("x-device-os", "iOS 27.0")]).await;
+    // Oversized or missing values never replace what is known.
+    get_signed_with(&app, &alice, uri, None, &[("x-device-model", &long)]).await;
+    let (status, body) = get_signed(&app, &alice, "/v1/mls/devices", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let device = &body["items"][0];
+    assert_eq!(device["model"], "iPhone18,1");
+    assert_eq!(device["os_version"], "iOS 27.0");
+    assert!(device["country"].is_null(), "no address to look up in tests");
 }
 
 #[tokio::test]

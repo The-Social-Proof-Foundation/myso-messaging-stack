@@ -24,8 +24,8 @@ struct Mem {
     welcomes: Vec<(String, String, String, Vec<u8>)>,
     group_infos: HashMap<String, (u64, Vec<u8>)>,
     self_messages: Vec<(String, i64, Vec<u8>)>,
-    /// (wallet, device_id) -> (first_seen_ms, last_seen_ms)
-    device_seen: HashMap<(String, String), (i64, i64)>,
+    /// (wallet, device_id) -> activity
+    device_seen: HashMap<(String, String), DeviceSeen>,
     /// (wallet, key_id, seq, body, created_ms)
     backup: Vec<(String, String, i64, Vec<u8>, i64)>,
     backup_seq: i64,
@@ -50,6 +50,36 @@ pub struct DeviceSeen {
     pub device_id: String,
     pub first_seen_ms: i64,
     pub last_seen_ms: i64,
+    pub info: DeviceInfo,
+}
+
+/// What the "Devices" list shows about a device. Display only: model and OS are self-reported.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceInfo {
+    /// Hardware identifier, e.g. `iPhone18,1`.
+    pub model: Option<String>,
+    /// e.g. `iOS 27.0`.
+    pub os_version: Option<String>,
+    pub city: Option<String>,
+    /// ISO 3166-1 alpha-2.
+    pub country: Option<String>,
+}
+
+impl DeviceInfo {
+    /// Keep what an older client or a failed lookup left out. City and country move together, so a
+    /// country-only match never keeps the previous city.
+    fn merge(&mut self, new: &DeviceInfo) {
+        if new.model.is_some() {
+            self.model = new.model.clone();
+        }
+        if new.os_version.is_some() {
+            self.os_version = new.os_version.clone();
+        }
+        if new.country.is_some() {
+            self.city = new.city.clone();
+            self.country = new.country.clone();
+        }
+    }
 }
 
 /// Max self-group rows kept per wallet (history bundles are transient).
@@ -443,14 +473,24 @@ impl MlsStore {
     }
 
     /// Record that a device of `wallet` is active now.
-    pub async fn touch_device(&self, wallet: &str, device_id: &str) -> R<()> {
+    pub async fn touch_device(&self, wallet: &str, device_id: &str, info: &DeviceInfo) -> R<()> {
         if let Some(pool) = self.pool.get() {
             sqlx::query(
-                "INSERT INTO mls_device_seen (wallet, device_id) VALUES ($1, $2) \
-                 ON CONFLICT (wallet, device_id) DO UPDATE SET last_seen_at = NOW()",
+                "INSERT INTO mls_device_seen AS d (wallet, device_id, model, os_version, city, country) \
+                 VALUES ($1, $2, $3, $4, $5, $6) \
+                 ON CONFLICT (wallet, device_id) DO UPDATE SET \
+                    last_seen_at = NOW(), \
+                    model = COALESCE(EXCLUDED.model, d.model), \
+                    os_version = COALESCE(EXCLUDED.os_version, d.os_version), \
+                    city = CASE WHEN EXCLUDED.country IS NULL THEN d.city ELSE EXCLUDED.city END, \
+                    country = COALESCE(EXCLUDED.country, d.country)",
             )
             .bind(wallet)
             .bind(device_id)
+            .bind(&info.model)
+            .bind(&info.os_version)
+            .bind(&info.city)
+            .bind(&info.country)
             .execute(pool)
             .await?;
             return Ok(());
@@ -461,8 +501,16 @@ impl MlsStore {
             .unwrap()
             .device_seen
             .entry((wallet.to_string(), device_id.to_string()))
-            .and_modify(|e| e.1 = now)
-            .or_insert((now, now));
+            .and_modify(|e| {
+                e.last_seen_ms = now;
+                e.info.merge(info);
+            })
+            .or_insert_with(|| DeviceSeen {
+                device_id: device_id.to_string(),
+                first_seen_ms: now,
+                last_seen_ms: now,
+                info: info.clone(),
+            });
         Ok(())
     }
 
@@ -470,7 +518,7 @@ impl MlsStore {
     pub async fn devices_seen(&self, wallet: &str) -> R<Vec<DeviceSeen>> {
         if let Some(pool) = self.pool.get() {
             let rows = sqlx::query(
-                "SELECT device_id, \
+                "SELECT device_id, model, os_version, city, country, \
                         (EXTRACT(EPOCH FROM first_seen_at) * 1000)::BIGINT AS first_ms, \
                         (EXTRACT(EPOCH FROM last_seen_at) * 1000)::BIGINT AS last_ms \
                  FROM mls_device_seen WHERE wallet = $1 ORDER BY last_seen_at DESC LIMIT 100",
@@ -484,6 +532,12 @@ impl MlsStore {
                     device_id: r.get("device_id"),
                     first_seen_ms: r.get("first_ms"),
                     last_seen_ms: r.get("last_ms"),
+                    info: DeviceInfo {
+                        model: r.get("model"),
+                        os_version: r.get("os_version"),
+                        city: r.get("city"),
+                        country: r.get("country"),
+                    },
                 })
                 .collect());
         }
@@ -492,7 +546,7 @@ impl MlsStore {
             .device_seen
             .iter()
             .filter(|((w, _), _)| w == wallet)
-            .map(|((_, d), (first, last))| DeviceSeen { device_id: d.clone(), first_seen_ms: *first, last_seen_ms: *last })
+            .map(|(_, seen)| seen.clone())
             .collect();
         out.sort_by(|a, b| b.last_seen_ms.cmp(&a.last_seen_ms));
         Ok(out)
@@ -545,15 +599,31 @@ mod tests {
     #[tokio::test]
     async fn device_activity_is_per_wallet_and_cleared_on_logout() {
         let store = MlsStore::new();
-        store.touch_device("0xa", "phone").await.unwrap();
-        store.touch_device("0xb", "phone").await.unwrap();
-        store.touch_device("0xa", "laptop").await.unwrap();
+        store.touch_device("0xa", "phone", &DeviceInfo::default()).await.unwrap();
+        store.touch_device("0xb", "phone", &DeviceInfo::default()).await.unwrap();
+        store.touch_device("0xa", "laptop", &DeviceInfo::default()).await.unwrap();
         let seen = store.devices_seen("0xa").await.unwrap();
         assert_eq!(seen.len(), 2);
         assert!(seen.iter().all(|d| d.last_seen_ms >= d.first_seen_ms));
         store.delete_device_key_packages("0xa", "laptop").await.unwrap();
         let ids: Vec<_> = store.devices_seen("0xa").await.unwrap().into_iter().map(|d| d.device_id).collect();
         assert_eq!(ids, vec!["phone".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn device_info_keeps_known_values_and_moves_place_together() {
+        let store = MlsStore::new();
+        let info = |model: Option<&str>, city: Option<&str>, country: Option<&str>| DeviceInfo {
+            model: model.map(Into::into),
+            os_version: None,
+            city: city.map(Into::into),
+            country: country.map(Into::into),
+        };
+        store.touch_device("0xa", "phone", &info(Some("iPhone18,1"), Some("Dallas"), Some("US"))).await.unwrap();
+        store.touch_device("0xa", "phone", &DeviceInfo::default()).await.unwrap();
+        assert_eq!(store.devices_seen("0xa").await.unwrap()[0].info, info(Some("iPhone18,1"), Some("Dallas"), Some("US")));
+        store.touch_device("0xa", "phone", &info(None, None, Some("CA"))).await.unwrap();
+        assert_eq!(store.devices_seen("0xa").await.unwrap()[0].info, info(Some("iPhone18,1"), None, Some("CA")));
     }
 
     #[tokio::test]
