@@ -515,7 +515,7 @@ pub async fn create_public_message(
                 .store()
                 .get_message(reply_to)
                 .await?
-                .filter(|p| p.group_id.eq_ignore_ascii_case(&group_id))
+                .filter(|p| p.group_id.eq_ignore_ascii_case(&group_id) && !p.is_system())
                 .ok_or_else(|| {
                     ApiError::BadRequest("reply_to is not a message in this group".into())
                 })?;
@@ -895,7 +895,7 @@ pub async fn react_public_message(
     let message = store
         .get_message(req.message_id)
         .await?
-        .filter(|m| m.group_id.eq_ignore_ascii_case(&group_id))
+        .filter(|m| m.group_id.eq_ignore_ascii_case(&group_id) && !m.is_system())
         .filter(|m| m.deleted_at.is_none() && m.hidden_at.is_none())
         .ok_or_else(|| ApiError::NotFound(format!("Message not found: {}", req.message_id)))?;
     state
@@ -1067,7 +1067,7 @@ pub async fn delete_public_message(
     let message = store
         .get_message(req.message_id)
         .await?
-        .filter(|m| m.group_id.eq_ignore_ascii_case(&group_id))
+        .filter(|m| m.group_id.eq_ignore_ascii_case(&group_id) && !m.is_system())
         .ok_or_else(|| ApiError::NotFound(format!("Message not found: {}", req.message_id)))?;
 
     let sender = &auth.sender_address;
@@ -1434,7 +1434,7 @@ pub async fn report_public(
         let message = store
             .get_message(message_id)
             .await?
-            .filter(|m| m.group_id.eq_ignore_ascii_case(&group_id))
+            .filter(|m| m.group_id.eq_ignore_ascii_case(&group_id) && !m.is_system())
             .ok_or_else(|| ApiError::NotFound(format!("Message not found: {message_id}")))?;
         if message.sender.eq_ignore_ascii_case(&reporter) {
             return Err(ApiError::BadRequest("You can't report your own message".into()));
@@ -2373,6 +2373,36 @@ pub async fn get_public_addressed_count(
             &address,
             q.after_order.unwrap_or(0),
             ADDRESSED_COUNT_CAP,
+            &hidden,
+        )
+        .await?;
+    Ok(Json(serde_json::json!({ "group_id": group.group_id, "count": count })))
+}
+
+/// Counted no further: clients show 99+.
+const UNREAD_COUNT_CAP: i64 = 100;
+
+/// GET /v1/public-groups/:group_id/unread/:address?after_order= — messages from others after the
+/// wallet's read position, without membership lines (joins never badge).
+pub async fn get_public_unread_count(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((group_id, address)): Path<(String, String)>,
+    Query(q): Query<AddressedQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    check_ip(&state, &headers, IpBucket::Discovery).await?;
+    let group = visible_group(&state, &group_id)?;
+    let address = normalize_address(&address)
+        .ok_or_else(|| ApiError::BadRequest("address must be 0x + up to 64 hex".into()))?;
+    let hidden = viewer_blocked(&state, Some(&address)).await;
+    let count = state
+        .public_groups
+        .store()
+        .count_unread_after(
+            &group.group_id,
+            &address,
+            q.after_order.unwrap_or(0),
+            UNREAD_COUNT_CAP,
             &hidden,
         )
         .await?;

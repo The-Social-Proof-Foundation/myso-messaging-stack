@@ -110,7 +110,7 @@ async fn main() {
                             name: seed.name,
                             uuid: group_id.clone(),
                         },
-                        &none,
+                        "tx:0", &none,
                         || 0,
                         chrono::Utc::now(),
                     )
@@ -119,7 +119,7 @@ async fn main() {
                     registry
                         .apply(
                             &PublicGroupChainEvent::HandleSet { group_id, handle },
-                            &none,
+                            "tx:0", &none,
                             || 0,
                             chrono::Utc::now(),
                         )

@@ -8,6 +8,17 @@ pub const JOIN_MODE_OPEN: i16 = 0;
 pub const POSTING_ALL_MEMBERS: i16 = 0;
 pub const POSTING_ADMINS_ONLY: i16 = 1;
 
+/// Relayer-written history lines for chain membership changes. Never posted by clients, never
+/// pushed, and never counted as unread or as discovery activity.
+pub const PUBLIC_KIND_MEMBER_JOINED: &str = "member_joined";
+pub const PUBLIC_KIND_MEMBER_LEFT: &str = "member_left";
+pub const PUBLIC_KIND_MEMBER_REMOVED: &str = "member_removed";
+pub const PUBLIC_SYSTEM_KINDS: [&str; 3] = [
+    PUBLIC_KIND_MEMBER_JOINED,
+    PUBLIC_KIND_MEMBER_LEFT,
+    PUBLIC_KIND_MEMBER_REMOVED,
+];
+
 /// Chain-mirrored public group. Settings come from `public_group::PublicGroupConfigUpdated`;
 /// `staff` is the creator, `PermissionsAdmin` holders and moderators.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -103,6 +114,41 @@ pub struct PublicMessage {
     /// Hidden after enough member reports, until a review dismisses them.
     pub hidden_at: Option<DateTime<Utc>>,
     pub attachments: Vec<PublicAttachmentRef>,
+}
+
+impl PublicMessage {
+    pub fn is_system(&self) -> bool {
+        PUBLIC_SYSTEM_KINDS.contains(&self.kind.as_str())
+    }
+
+    /// A membership line: `sender` is the member, `nonce` the chain event key (idempotent).
+    pub fn system(
+        group_id: &str,
+        member: &str,
+        kind: &str,
+        event_key: &str,
+        at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            group_id: group_id.to_string(),
+            seq: 0,
+            sender: member.to_ascii_lowercase(),
+            kind: kind.to_string(),
+            text: String::new(),
+            shared_post_address: None,
+            reply_to: None,
+            mentions: Vec::new(),
+            nonce: format!("{event_key}:{kind}"),
+            client_created_at_ms: at.timestamp_millis(),
+            key_id: Vec::new(),
+            created_at: at,
+            deleted_at: None,
+            deleted_by: None,
+            hidden_at: None,
+            attachments: Vec::new(),
+        }
+    }
 }
 
 /// An uploaded public attachment. `message_id` is set once a message posts it.

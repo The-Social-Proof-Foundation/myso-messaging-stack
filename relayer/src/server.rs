@@ -492,6 +492,10 @@ pub fn build_router(app_state: AppState, auth_state: AuthState, config: &Config)
                 get(public_groups::get_public_addressed_count),
             )
             .route(
+                "/v1/public-groups/:group_id/unread/:address",
+                get(public_groups::get_public_unread_count),
+            )
+            .route(
                 "/v1/public-groups/:group_id/online-count",
                 get(public_groups::get_public_online_count),
             )

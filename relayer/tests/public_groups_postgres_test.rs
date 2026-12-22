@@ -480,3 +480,37 @@ async fn takedown_restrictions_and_removals_persist() {
         .collect();
     assert!(again.is_empty());
 }
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing at a test Postgres database"]
+async fn membership_lines_are_unsigned_idempotent_and_never_unread() {
+    create_postgres_storage(&database_url()).await.unwrap();
+    let (store, group) = store_with_group().await;
+    let at = Utc::now();
+    let joined = store
+        .insert_system_message(PublicMessage::system(&group, "0xBob", "member_joined", "tx:3", at))
+        .await
+        .unwrap();
+    let replay = store
+        .insert_system_message(PublicMessage::system(&group, "0xbob", "member_joined", "tx:3", at))
+        .await
+        .unwrap();
+    assert!(joined.created && !replay.created);
+    assert_eq!(replay.message.id, joined.message.id);
+    assert_eq!(joined.message.seq, 1);
+    let text = store
+        .insert_message(message(&group, "0xalice", "n1"), signature(false))
+        .await
+        .unwrap();
+    assert_eq!(text.message.seq, 2);
+
+    let page = store.list_messages(&group, None, None, 10).await.unwrap();
+    assert_eq!(page.len(), 2);
+    assert!(page[0].is_system() && page[0].key_id.is_empty() && page[0].sender == "0xbob");
+    assert!(store.get_signature(joined.message.id).await.unwrap().is_none());
+    assert_eq!(store.count_unread_after(&group, "0xcarol", 0, 100, &[]).await.unwrap(), 1);
+    assert_eq!(store.count_unread_after(&group, "0xalice", 0, 100, &[]).await.unwrap(), 0);
+
+    let row = store.load_groups().await.unwrap().into_iter().find(|g| g.group_id == group).unwrap();
+    assert_eq!(row.last_order, 2);
+}

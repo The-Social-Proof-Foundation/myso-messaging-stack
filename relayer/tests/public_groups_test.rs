@@ -108,7 +108,7 @@ async fn create_group(state: &AppState, creator: &str) {
                 name: "Rustaceans".into(),
                 uuid: "u".into(),
             },
-            &HashSet::new(),
+            "tx:0", &HashSet::new(),
             || 0,
             Utc::now(),
         )
@@ -374,7 +374,7 @@ async fn slow_mode_and_announcements_only() {
                 posting_mode: 0,
                 member_cap: 0,
             },
-            &HashSet::new(),
+            "tx:0", &HashSet::new(),
             || 0,
             Utc::now(),
         )
@@ -400,7 +400,7 @@ async fn slow_mode_and_announcements_only() {
                 posting_mode: 1,
                 member_cap: 0,
             },
-            &HashSet::new(),
+            "tx:0", &HashSet::new(),
             || 0,
             Utc::now(),
         )
@@ -420,7 +420,7 @@ async fn discovery_and_unknown_groups() {
         .public_groups
         .apply(
             &PublicGroupChainEvent::HandleSet { group_id: GROUP.into(), handle: "rust".into() },
-            &HashSet::new(),
+            "tx:0", &HashSet::new(),
             || 0,
             Utc::now(),
         )
@@ -647,7 +647,7 @@ async fn group_reports_hide_it_from_discovery_only() {
         .public_groups
         .apply(
             &PublicGroupChainEvent::Joined { group_id: GROUP.into(), member: "0xm".into(), member_count: 200 },
-            &HashSet::new(),
+            "tx:0", &HashSet::new(),
             || 0,
             Utc::now(),
         )
@@ -870,7 +870,7 @@ async fn new_accounts_cant_link_or_post_fast() {
                 key: "link_allowlist".into(),
                 value: Some("docs.rs".into()),
             },
-            &HashSet::new(),
+            "tx:0", &HashSet::new(),
             || 0,
             Utc::now(),
         )

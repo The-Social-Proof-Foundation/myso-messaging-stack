@@ -8,7 +8,10 @@ use std::sync::{Arc, RwLock};
 use chrono::{DateTime, Utc};
 use tracing::warn;
 
-use crate::models::PublicGroup;
+use crate::models::public_group::{
+    PUBLIC_KIND_MEMBER_JOINED, PUBLIC_KIND_MEMBER_LEFT, PUBLIC_KIND_MEMBER_REMOVED,
+};
+use crate::models::{PublicGroup, PublicMessage};
 use crate::storage::{PublicGroupStore, StorageResult};
 
 use super::event_parser::PublicGroupChainEvent;
@@ -310,14 +313,16 @@ impl PublicGroupRegistry {
 
     /// Applies a chain event. Events for groups that aren't public (handles, names, admin
     /// grants on private groups) are ignored. `member_count` is called for bans, which don't
-    /// carry a count.
+    /// carry a count. Joins, leaves and bans also write a membership line keyed by
+    /// `event_key` (`{tx_digest}:{event_index}`), returned when newly stored.
     pub async fn apply(
         &self,
         event: &PublicGroupChainEvent,
+        event_key: &str,
         system_objects: &HashSet<String>,
         member_count: impl FnOnce() -> i64,
         now: DateTime<Utc>,
-    ) {
+    ) -> Option<PublicMessage> {
         let updated = {
             let mut groups = self.groups.write().expect("public group registry poisoned");
             let key = event.group_id().to_ascii_lowercase();
@@ -333,10 +338,10 @@ impl PublicGroupRegistry {
                 });
             }
             let Some(group) = groups.get_mut(&key) else {
-                return;
+                return None;
             };
             if !apply_to_group(group, event, system_objects, member_count) {
-                return;
+                return None;
             }
             group.clone()
         };
@@ -360,6 +365,36 @@ impl PublicGroupRegistry {
             if let Err(e) = result {
                 warn!("public group {} join time for {member} failed: {e}", updated.group_id);
             }
+        }
+        let line = match event {
+            PublicGroupChainEvent::Joined { member, .. } => Some((member, PUBLIC_KIND_MEMBER_JOINED)),
+            PublicGroupChainEvent::Left { member, .. } => Some((member, PUBLIC_KIND_MEMBER_LEFT)),
+            PublicGroupChainEvent::Banned { member, .. } => Some((member, PUBLIC_KIND_MEMBER_REMOVED)),
+            _ => None,
+        };
+        let (member, kind) = line?;
+        if system_objects.contains(&member.to_ascii_lowercase()) {
+            return None;
+        }
+        let message = PublicMessage::system(&updated.group_id, member, kind, event_key, now);
+        match self.store.insert_system_message(message).await {
+            Ok(inserted) if inserted.created => {
+                self.note_order(&updated.group_id, inserted.message.seq);
+                Some(inserted.message)
+            }
+            Ok(_) => None,
+            Err(e) => {
+                warn!("public group {} {kind} line for {member} failed: {e}", updated.group_id);
+                None
+            }
+        }
+    }
+
+    /// Advances the cached `last_order` past a membership line (no activity, no `last_message_at`).
+    fn note_order(&self, group_id: &str, seq: i64) {
+        let mut groups = self.groups.write().expect("public group registry poisoned");
+        if let Some(group) = groups.get_mut(&group_id.to_ascii_lowercase()) {
+            group.last_order = group.last_order.max(seq);
         }
     }
 
@@ -517,7 +552,7 @@ mod tests {
     async fn create_then_settings_handle_and_metadata() {
         let r = registry();
         let none = HashSet::new();
-        r.apply(&created("0xG", "0xalice", "Room"), &none, || 0, Utc::now()).await;
+        r.apply(&created("0xG", "0xalice", "Room"), "tx:0", &none, || 0, Utc::now()).await;
         assert!(r.is_public("0xg"));
         r.apply(
             &PublicGroupChainEvent::ConfigUpdated {
@@ -527,14 +562,14 @@ mod tests {
                 posting_mode: 1,
                 member_cap: 10,
             },
-            &none,
+            "tx:0", &none,
             || 0,
             Utc::now(),
         )
         .await;
         r.apply(
             &PublicGroupChainEvent::HandleSet { group_id: "0xg".into(), handle: "Rust".into() },
-            &none,
+            "tx:0", &none,
             || 0,
             Utc::now(),
         )
@@ -545,7 +580,7 @@ mod tests {
                 key: RULES_KEY.into(),
                 value: Some("be kind".into()),
             },
-            &none,
+            "tx:0", &none,
             || 0,
             Utc::now(),
         )
@@ -572,14 +607,14 @@ mod tests {
         let r = registry_with_store(Arc::clone(&store)).await;
         let none = HashSet::new();
         let t0 = Utc::now();
-        r.apply(&created("0xg", "0xalice", "Room"), &none, || 0, t0).await;
+        r.apply(&created("0xg", "0xalice", "Room"), "tx:0", &none, || 0, t0).await;
         let t1 = t0 + chrono::Duration::minutes(5);
         let joined = PublicGroupChainEvent::Joined {
             group_id: "0xg".into(),
             member: "0xBob".into(),
             member_count: 2,
         };
-        r.apply(&joined, &none, || 0, t1).await;
+        r.apply(&joined, "tx:0", &none, || 0, t1).await;
         let wanted = vec!["0xalice".to_string(), "0xbob".to_string(), "0xcarol".to_string()];
         let times = store.member_joined_at("0xg", &wanted).await.unwrap();
         assert_eq!(times.get("0xalice"), Some(&t0));
@@ -590,9 +625,43 @@ mod tests {
             member: "0xbob".into(),
             member_count: 1,
         };
-        r.apply(&left, &none, || 0, t1).await;
+        r.apply(&left, "tx:0", &none, || 0, t1).await;
         let times = store.member_joined_at("0xg", &wanted).await.unwrap();
         assert!(!times.contains_key("0xbob"));
+    }
+
+    #[tokio::test]
+    async fn membership_changes_write_idempotent_lines_that_never_count_as_unread() {
+        let store: Arc<dyn PublicGroupStore> = Arc::new(InMemoryPublicGroupStore::new());
+        let r = registry_with_store(Arc::clone(&store)).await;
+        let none = HashSet::new();
+        let t0 = Utc::now();
+        assert!(r.apply(&created("0xg", "0xalice", "Room"), "tx:0", &none, || 0, t0).await.is_none());
+        let joined = PublicGroupChainEvent::Joined {
+            group_id: "0xg".into(),
+            member: "0xBob".into(),
+            member_count: 2,
+        };
+        let line = r.apply(&joined, "tx:1", &none, || 0, t0).await.expect("join line");
+        assert_eq!(line.kind, "member_joined");
+        assert_eq!(line.sender, "0xbob");
+        assert_eq!(line.seq, 1);
+        assert!(line.is_system());
+        assert!(r.apply(&joined, "tx:1", &none, || 0, t0).await.is_none(), "replay is idempotent");
+        let left = PublicGroupChainEvent::Left {
+            group_id: "0xg".into(),
+            member: "0xbob".into(),
+            member_count: 1,
+        };
+        let line = r.apply(&left, "tx:2", &none, || 0, t0).await.expect("leave line");
+        assert_eq!(line.kind, "member_left");
+        assert_eq!(line.seq, 2);
+        let group = r.get("0xg").unwrap();
+        assert_eq!(group.last_order, 2);
+        assert!(group.last_message_at.is_none(), "lines don't count as activity");
+        let page = store.list_messages("0xg", None, None, 10).await.unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(store.count_unread_after("0xg", "0xalice", 0, 100, &[]).await.unwrap(), 0);
     }
 
     #[test]
@@ -641,7 +710,7 @@ mod tests {
         let r = registry();
         r.apply(
             &PublicGroupChainEvent::NameUpdated { group_id: "0xp".into(), name: "secret".into() },
-            &HashSet::new(),
+            "tx:0", &HashSet::new(),
             || 0,
             Utc::now(),
         )
@@ -653,13 +722,13 @@ mod tests {
     async fn staff_tracks_moderators_admins_and_bans() {
         let r = registry();
         let system: HashSet<String> = ["0xleaver".to_string()].into();
-        r.apply(&created("0xg", "0xalice", "Room"), &system, || 0, Utc::now()).await;
+        r.apply(&created("0xg", "0xalice", "Room"), "tx:0", &system, || 0, Utc::now()).await;
         for event in [
             PublicGroupChainEvent::AdminGranted { group_id: "0xg".into(), member: "0xleaver".into() },
             PublicGroupChainEvent::ModeratorUpdated { group_id: "0xg".into(), member: "0xbob".into(), is_moderator: true },
             PublicGroupChainEvent::AdminGranted { group_id: "0xg".into(), member: "0xcarol".into() },
         ] {
-            r.apply(&event, &system, || 0, Utc::now()).await;
+            r.apply(&event, "tx:0", &system, || 0, Utc::now()).await;
         }
         let g = r.get("0xg").unwrap();
         assert!(g.is_staff("0xalice") && g.is_staff("0xbob") && g.is_staff("0xcarol"));
@@ -669,14 +738,14 @@ mod tests {
 
         r.apply(
             &PublicGroupChainEvent::Banned { group_id: "0xg".into(), member: "0xbob".into() },
-            &system,
+            "tx:0", &system,
             || 7,
             Utc::now(),
         )
         .await;
         r.apply(
             &PublicGroupChainEvent::ModeratorUpdated { group_id: "0xg".into(), member: "0xalice".into(), is_moderator: false },
-            &system,
+            "tx:0", &system,
             || 0,
             Utc::now(),
         )

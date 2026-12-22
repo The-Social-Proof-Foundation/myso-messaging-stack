@@ -830,7 +830,8 @@ impl RealtimeHub {
     /// members' inboxes, at most once per [`PUBLIC_ACTIVITY_INTERVAL`] per group: a busy public
     /// group would otherwise bump every member's inbox on every message.
     pub fn publish_public_message(&self, group_id: &str, frame: PublicFrame, message: PublicMessageResponse) {
-        if frame == PublicFrame::Created && self.take_public_activity_slot(group_id) {
+        let system = crate::models::public_group::PUBLIC_SYSTEM_KINDS.contains(&message.kind.as_str());
+        if frame == PublicFrame::Created && !system && self.take_public_activity_slot(group_id) {
             self.publish_group_activity(group_id, message.order);
         }
         let event_type = frame.event_type();

@@ -14,7 +14,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::auth::MembershipStoreType;
-use crate::models::public_group::{REACTORS_SHOWN, REPORT_OPEN};
+use crate::models::public_group::{PUBLIC_SYSTEM_KINDS, REACTORS_SHOWN, REPORT_OPEN};
 use crate::models::{
     media_pieces, PublicAttachment, PublicMediaKind, PublicReactionSummary, PublicGroup, PublicMessage, PublicMessageSignature, PublicRemoval,
     PublicReport, PublicRestriction,
@@ -62,6 +62,11 @@ pub trait PublicGroupStore: Send + Sync {
         signature: PublicMessageSignature,
     ) -> StorageResult<PublicInsert>;
 
+    /// Stores a membership line (`PublicMessage::system`): assigns the next `seq` without
+    /// touching `last_message_at`, so it never reorders discovery or the inbox. Idempotent on
+    /// `(group, sender, nonce)`.
+    async fn insert_system_message(&self, message: PublicMessage) -> StorageResult<PublicInsert>;
+
     async fn get_message(&self, id: Uuid) -> StorageResult<Option<PublicMessage>>;
 
     /// Messages in ascending `seq`: the newest page by default, older with `before_seq`,
@@ -89,6 +94,17 @@ pub trait PublicGroupStore: Send + Sync {
     /// Visible messages after `after_seq`, from someone else, that mention `wallet` or reply to
     /// one of its messages; counts up to `cap`.
     async fn count_addressed_after(
+        &self,
+        group_id: &str,
+        wallet: &str,
+        after_seq: i64,
+        cap: i64,
+        exclude_senders: &[String],
+    ) -> StorageResult<i64>;
+
+    /// Visible messages after `after_seq` from someone else, membership lines excluded; counts
+    /// up to `cap`.
+    async fn count_unread_after(
         &self,
         group_id: &str,
         wallet: &str,
@@ -234,6 +250,7 @@ impl PublicGroupStore for InMemoryPublicGroupStore {
             .messages
             .values()
             .filter(|m| m.created_at > since && m.deleted_at.is_none() && m.hidden_at.is_none())
+            .filter(|m| !m.is_system())
             .map(|m| (m.group_id.clone(), m.sender.clone(), m.created_at))
             .collect();
         rows.sort_by_key(|r| r.2);
@@ -302,6 +319,39 @@ impl PublicGroupStore for InMemoryPublicGroupStore {
                 stored.message_id = Some(message.id);
             }
         }
+        state.messages.insert(message.id, message.clone());
+        Ok(PublicInsert {
+            message,
+            created: true,
+        })
+    }
+
+    async fn insert_system_message(&self, mut message: PublicMessage) -> StorageResult<PublicInsert> {
+        let mut state = self.state.write().map_err(poisoned)?;
+        let nonce_key = (
+            message.group_id.clone(),
+            message.sender.clone(),
+            message.nonce.clone(),
+        );
+        if let Some(existing) = state.by_nonce.get(&nonce_key) {
+            let existing = state.messages[existing].clone();
+            return Ok(PublicInsert {
+                message: existing,
+                created: false,
+            });
+        }
+        let group = state
+            .groups
+            .get_mut(&message.group_id)
+            .ok_or_else(|| StorageError::GroupNotFound(message.group_id.clone()))?;
+        group.last_order += 1;
+        message.seq = group.last_order;
+        state.by_nonce.insert(nonce_key, message.id);
+        state
+            .by_group
+            .entry(message.group_id.clone())
+            .or_default()
+            .push(message.id);
         state.messages.insert(message.id, message.clone());
         Ok(PublicInsert {
             message,
@@ -392,6 +442,29 @@ impl PublicGroupStore for InMemoryPublicGroupStore {
             .filter(|m| m.seq > after_seq && m.deleted_at.is_none() && m.hidden_at.is_none())
             .filter(|m| m.sender != wallet && !exclude_senders.contains(&m.sender))
             .filter(|m| m.mentions.iter().any(|w| w == wallet) || replies_to_wallet(m))
+            .take(cap.max(0) as usize)
+            .count();
+        Ok(count as i64)
+    }
+
+    async fn count_unread_after(
+        &self,
+        group_id: &str,
+        wallet: &str,
+        after_seq: i64,
+        cap: i64,
+        exclude_senders: &[String],
+    ) -> StorageResult<i64> {
+        let state = self.state.read().map_err(poisoned)?;
+        let Some(ids) = state.by_group.get(group_id) else {
+            return Ok(0);
+        };
+        let count = ids
+            .iter()
+            .map(|id| &state.messages[id])
+            .filter(|m| m.seq > after_seq && m.deleted_at.is_none() && m.hidden_at.is_none())
+            .filter(|m| !m.is_system())
+            .filter(|m| m.sender != wallet && !exclude_senders.contains(&m.sender))
             .take(cap.max(0) as usize)
             .count();
         Ok(count as i64)
@@ -760,10 +833,12 @@ impl PublicGroupStore for PostgresPublicGroupStore {
         sqlx::query_as(
             "SELECT group_id, sender, created_at FROM public_messages \
              WHERE created_at > $1 AND deleted_at IS NULL AND hidden_at IS NULL \
+               AND NOT (kind = ANY($3)) \
              ORDER BY created_at LIMIT $2",
         )
         .bind(since)
         .bind(limit)
+        .bind(&PUBLIC_SYSTEM_KINDS[..])
         .fetch_all(&self.pool)
         .await
         .map_err(op_failed)
@@ -971,6 +1046,68 @@ impl PublicGroupStore for PostgresPublicGroupStore {
         })
     }
 
+    async fn insert_system_message(&self, mut message: PublicMessage) -> StorageResult<PublicInsert> {
+        if let Some(existing) = self
+            .find_by_nonce(&message.group_id, &message.sender, &message.nonce)
+            .await?
+        {
+            return Ok(PublicInsert {
+                message: existing,
+                created: false,
+            });
+        }
+        let mut tx = self.pool.begin().await.map_err(op_failed)?;
+        let seq: Option<i64> = sqlx::query_scalar(
+            "UPDATE public_groups SET last_order = last_order + 1 \
+             WHERE group_id = $1 RETURNING last_order",
+        )
+        .bind(&message.group_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(op_failed)?;
+        let Some(seq) = seq else {
+            return Err(StorageError::GroupNotFound(message.group_id));
+        };
+        message.seq = seq;
+        let inserted = sqlx::query(
+            r#"INSERT INTO public_messages (
+                id, group_id, seq, sender, kind, text, mentions, nonce, client_created_at_ms,
+                key_id, created_at, attachments
+            ) VALUES ($1, $2, $3, $4, $5, '', '[]'::jsonb, $6, $7, NULL, $8, '[]'::jsonb)"#,
+        )
+        .bind(message.id)
+        .bind(&message.group_id)
+        .bind(message.seq)
+        .bind(&message.sender)
+        .bind(&message.kind)
+        .bind(&message.nonce)
+        .bind(message.client_created_at_ms)
+        .bind(message.created_at)
+        .execute(&mut *tx)
+        .await;
+        if let Err(e) = inserted {
+            if is_unique_violation(&e) {
+                drop(tx);
+                if let Some(existing) = self
+                    .find_by_nonce(&message.group_id, &message.sender, &message.nonce)
+                    .await?
+                {
+                    return Ok(PublicInsert {
+                        message: existing,
+                        created: false,
+                    });
+                }
+            }
+            return Err(op_failed(e));
+        }
+        tx.commit().await.map_err(op_failed)?;
+        self.notify(PUBLIC_MESSAGE_CREATED_EVENT_TYPE, &message).await;
+        Ok(PublicInsert {
+            message,
+            created: true,
+        })
+    }
+
     async fn get_message(&self, id: Uuid) -> StorageResult<Option<PublicMessage>> {
         let row = sqlx::query_as::<_, PublicMessageRow>(&format!(
             "SELECT {MESSAGE_COLUMNS} FROM public_messages WHERE id = $1"
@@ -1077,6 +1214,33 @@ impl PublicGroupStore for PostgresPublicGroupStore {
         .bind(after_seq)
         .bind(cap)
         .bind(exclude_senders)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(op_failed)
+    }
+
+    async fn count_unread_after(
+        &self,
+        group_id: &str,
+        wallet: &str,
+        after_seq: i64,
+        cap: i64,
+        exclude_senders: &[String],
+    ) -> StorageResult<i64> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM ( \
+               SELECT 1 FROM public_messages m \
+               WHERE m.group_id = $1 AND m.seq > $3 AND m.sender <> $2 \
+                 AND NOT (m.sender = ANY($5)) AND NOT (m.kind = ANY($6)) \
+                 AND m.deleted_at IS NULL AND m.hidden_at IS NULL \
+               LIMIT $4) unread",
+        )
+        .bind(group_id)
+        .bind(wallet)
+        .bind(after_seq)
+        .bind(cap)
+        .bind(exclude_senders)
+        .bind(&PUBLIC_SYSTEM_KINDS[..])
         .fetch_one(&self.pool)
         .await
         .map_err(op_failed)
@@ -1579,7 +1743,7 @@ struct PublicMessageRow {
     mentions: Json<Vec<String>>,
     nonce: String,
     client_created_at_ms: i64,
-    key_id: Vec<u8>,
+    key_id: Option<Vec<u8>>,
     created_at: DateTime<Utc>,
     deleted_at: Option<DateTime<Utc>>,
     deleted_by: Option<String>,
@@ -1601,7 +1765,7 @@ impl From<PublicMessageRow> for PublicMessage {
             mentions: r.mentions.0,
             nonce: r.nonce,
             client_created_at_ms: r.client_created_at_ms,
-            key_id: r.key_id,
+            key_id: r.key_id.unwrap_or_default(),
             created_at: r.created_at,
             deleted_at: r.deleted_at,
             deleted_by: r.deleted_by,

@@ -47,7 +47,9 @@ use super::message_gate::MessageGateService;
 use super::messaging_config::{MessagingConfigCache, MessagingConfigSnapshot};
 use super::public_groups::PublicGroupRegistry;
 use super::push::PushService;
-use super::realtime::{notify_user_feed_event, DiscoveryReason, RealtimeHub, UserFeedEvent};
+use super::realtime::{
+    notify_user_feed_event, DiscoveryReason, PublicFrame, RealtimeHub, UserFeedEvent,
+};
 use super::system_objects::{is_system_object, system_object_addresses};
 
 use crate::models::workflow_item::WorkflowItem;
@@ -1039,9 +1041,12 @@ impl MembershipSyncService {
                 ) {
                     let membership = self.membership_store.clone();
                     let group_id = public_event.group_id().to_string();
-                    self.public_groups
+                    let event_key = format!("{tx_digest}:{event_index}");
+                    let line = self
+                        .public_groups
                         .apply(
                             &public_event,
+                            &event_key,
                             &self.system_object_addrs,
                             move || {
                                 i64::try_from(membership.list_member_addresses(&group_id).len())
@@ -1050,6 +1055,14 @@ impl MembershipSyncService {
                             checkpoint_ts,
                         )
                         .await;
+                    if let (Some(line), true) = (line, self.inline_realtime_publish) {
+                        let group_id = line.group_id.clone();
+                        self.realtime_hub.publish_public_message(
+                            &group_id,
+                            PublicFrame::Created,
+                            line.into(),
+                        );
+                    }
                 }
 
                 if let Some(agent_created) =
