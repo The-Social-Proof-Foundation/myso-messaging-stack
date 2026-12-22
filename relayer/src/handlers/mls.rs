@@ -5,7 +5,8 @@ use axum::extract::{Path, Query, State};
 use axum::{Extension, Json};
 use serde::Deserialize;
 
-use crate::auth::request_sender::{parse_request_key, verify_request_sender};
+use crate::auth::address_alias;
+use crate::auth::request_sender::{parse_request_key, verify_request_sender_or_alias};
 use crate::auth::signature::strip_hex_prefix;
 use crate::auth::AuthContext;
 use crate::handlers::messages::error::ApiError;
@@ -71,7 +72,7 @@ async fn verify_certificate(cert: &myso_mls::DeviceCertificate, wallet: &str) ->
     let signature = hex_bytes("certificate.sig", &cert.sig)?;
     let signer = hex_bytes("certificate.signer_key", &cert.signer_key)?;
     let key = parse_request_key(&signer).map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    verify_request_sender(cert.signed_canonical().as_bytes(), &signature, &key, wallet)
+    verify_request_sender_or_alias(cert.signed_canonical().as_bytes(), &signature, &key, wallet, address_alias::shared())
         .await
         .map_err(|e| ApiError::BadRequest(format!("certificate rejected: {e}")))?;
     Ok(())

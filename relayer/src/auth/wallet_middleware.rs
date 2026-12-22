@@ -15,7 +15,8 @@ use http_body_util::BodyExt;
 use serde::Deserialize;
 
 use super::{
-    request_sender::{parse_request_key, verify_request_sender},
+    address_alias,
+    request_sender::{parse_request_key, verify_request_sender_or_alias},
     signature::{strip_hex_prefix, validate_timestamp},
     types::{AuthContext, AuthError},
     AuthState,
@@ -170,8 +171,14 @@ pub async fn wallet_auth_middleware(
     }
 
     let verified =
-        match verify_request_sender(&message_bytes, &signature_bytes, &request_key, &sender_address)
-            .await
+        match verify_request_sender_or_alias(
+            &message_bytes,
+            &signature_bytes,
+            &request_key,
+            &sender_address,
+            address_alias::shared(),
+        )
+        .await
         {
             Ok(v) => v,
             Err(e) => {

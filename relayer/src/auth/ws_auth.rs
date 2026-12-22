@@ -6,7 +6,8 @@ use serde::Serialize;
 
 use super::middleware::get_header;
 use super::permissions::MessagingPermission;
-use super::request_sender::{parse_request_key, verify_request_sender};
+use super::address_alias;
+use super::request_sender::{parse_request_key, verify_request_sender_or_alias};
 use super::signature::{strip_hex_prefix, validate_timestamp};
 use super::types::{AuthContext, AuthError};
 use super::MembershipStore;
@@ -102,8 +103,14 @@ pub async fn authenticate_ws_upgrade(
 
     let canonical = format!("{timestamp}:{sender_address}:{group_id}");
     let verified =
-        verify_request_sender(canonical.as_bytes(), &signature_bytes, &request_key, &sender_address)
-            .await
+        verify_request_sender_or_alias(
+            canonical.as_bytes(),
+            &signature_bytes,
+            &request_key,
+            &sender_address,
+            address_alias::shared(),
+        )
+        .await
             .map_err(|err| auth_error_response(StatusCode::UNAUTHORIZED, err))?;
 
     if !membership_store.has_permission(
@@ -210,8 +217,14 @@ pub async fn authenticate_user_ws_upgrade(
 
     let canonical = format!("{timestamp}:{sender_address}");
     let verified =
-        verify_request_sender(canonical.as_bytes(), &signature_bytes, &request_key, &sender_address)
-            .await
+        verify_request_sender_or_alias(
+            canonical.as_bytes(),
+            &signature_bytes,
+            &request_key,
+            &sender_address,
+            address_alias::shared(),
+        )
+        .await
             .map_err(|err| auth_error_response(StatusCode::UNAUTHORIZED, err))?;
 
     Ok(AuthContext {

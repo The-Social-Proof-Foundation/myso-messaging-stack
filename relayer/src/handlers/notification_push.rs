@@ -6,7 +6,8 @@ use axum::Json;
 use chrono::Utc;
 use serde::Deserialize;
 
-use crate::auth::request_sender::{parse_request_key, verify_request_sender};
+use crate::auth::address_alias;
+use crate::auth::request_sender::{parse_request_key, verify_request_sender_or_alias};
 use crate::auth::signature::strip_hex_prefix;
 use crate::auth::AuthContext;
 use crate::handlers::messages::error::ApiError;
@@ -94,7 +95,7 @@ async fn verify_key_certificate(
         .map_err(|e| ApiError::BadRequest(format!("key_certificate.public_key: {e}")))?;
     let request_key = parse_request_key(&signer_key)
         .map_err(|e| ApiError::BadRequest(format!("key_certificate.public_key: {e}")))?;
-    verify_request_sender(canonical.as_bytes(), &signature, &request_key, wallet)
+    verify_request_sender_or_alias(canonical.as_bytes(), &signature, &request_key, wallet, address_alias::shared())
         .await
         .map_err(|e| ApiError::BadRequest(format!("key_certificate rejected: {e}")))?;
     Ok(DeviceKeyCertificate {

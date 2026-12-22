@@ -86,7 +86,7 @@ pub async fn auth_middleware(
     };
 
     let (parts, body) = request.into_parts();
-    let (auth_context, body_bytes) = match authenticate(&state, &parts, body, &method, false).await {
+    let (auth_context, body_bytes) = match authenticate(&state, &parts, body, &method).await {
         Ok(authenticated) => authenticated,
         Err(response) => return response,
     };
@@ -128,7 +128,7 @@ pub async fn signed_request_middleware(
         return next.run(request).await;
     }
     let (parts, body) = request.into_parts();
-    let (auth_context, body_bytes) = match authenticate(&state, &parts, body, &method, true).await {
+    let (auth_context, body_bytes) = match authenticate(&state, &parts, body, &method).await {
         Ok(authenticated) => authenticated,
         Err(response) => return response,
     };
@@ -144,7 +144,6 @@ async fn authenticate(
     parts: &axum::http::request::Parts,
     body: Body,
     method: &Method,
-    allow_alias: bool,
 ) -> Result<(AuthContext, axum::body::Bytes), Response> {
     // 1. Extract signature from X-Signature header
     let signature_hex = match get_header(&parts.headers, "x-signature") {
@@ -292,7 +291,7 @@ async fn authenticate(
 
     // 8-9. Verify the signature and that it belongs to sender_address
     //      (key derivation, or a chain-verified zkLogin proof).
-    let aliases = if allow_alias { address_alias::shared() } else { None };
+    let aliases = address_alias::shared();
     let verified = match verify_request_sender_or_alias(
         &message_bytes,
         &signature_bytes,
