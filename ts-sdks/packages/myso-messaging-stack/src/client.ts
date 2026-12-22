@@ -9,6 +9,7 @@ import type { ClientWithCoreApi } from '@socialproof/myso/client';
 import type { Transaction } from '@socialproof/myso/transactions';
 import { fromHex, normalizeMySoAddress, toBase64 } from '@socialproof/myso/utils';
 
+import { isAddressAlias } from './address-aliases.js';
 import { BlockedMessagingError, BlockGatingClient } from './block-gating.js';
 import { emojiToStorage } from './emoji.js';
 import { messagingPermissionTypes } from './constants.js';
@@ -1364,6 +1365,7 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 		 * resolve its `success`, throw when unreachable. Defaults to this client's own fullnode.
 		 */
 		verifyZkLogin?: (message: Uint8Array, signatureHex: string, wallet: string) => Promise<boolean>;
+		isAlias?: (owner: string, alias: string) => Promise<boolean>;
 		/**
 		 * `false` for an agent's own device: it only sends (as itself) and never becomes the
 		 * session messages are read through. Defaults to `true` for the first session.
@@ -1407,6 +1409,7 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 							return res.success;
 						}),
 					currentEpoch: async () => BigInt((await core.getCurrentSystemState()).systemState.epoch),
+					isAlias: options.isAlias ?? ((owner, alias) => isAddressAlias(this.#client, owner, alias)),
 				},
 			),
 			verifyRow: (row) => this.#verifyRawMessage(row),

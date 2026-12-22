@@ -12,7 +12,7 @@ export {
 } from './registry.js';
 export type { ChainMlsDeviceRegistryOptions, MlsDeviceRecord, MlsDeviceRegistryReader, MlsRegistrySubmitter } from './registry.js';
 export { CertificateCache, REGISTRY_MAX_STALE_MS, REGISTRY_TTL_MS, certificateDigest } from './certificates.js';
-export type { CertificateVerifierOptions, ZkLoginVerifyHook } from './certificates.js';
+export type { AddressAliasHook, CertificateVerifierOptions, ZkLoginVerifyHook } from './certificates.js';
 export { MlsGroupUnavailableError, MlsMembersUnverifiedError } from './errors.js';
 export type { MlsUnavailableReason } from './errors.js';
 export {

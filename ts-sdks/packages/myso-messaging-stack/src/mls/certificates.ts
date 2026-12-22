@@ -11,7 +11,8 @@
  */
 
 import { Ed25519PublicKey } from '@socialproof/myso/keypairs/ed25519';
-import { fromHex, toHex } from '@socialproof/myso/utils';
+import { MLDSA65PublicKey } from '@socialproof/myso/keypairs/mldsa65';
+import { fromHex, normalizeMySoAddress, toBase64, toHex } from '@socialproof/myso/utils';
 import { computeZkLoginAddressFromSeed, parseZkLoginSignature } from '@socialproof/myso/zklogin';
 
 import { MULTISIG_PUBLIC_KEY_HEX, parseSingleMemberMultisig, verifyMultisigKeyMember } from '../multisig.js';
@@ -20,6 +21,7 @@ import type { MlsCertificateStatus, MlsDeviceCertificate, MlsStateStore } from '
 
 const utf8 = new TextEncoder();
 const ZKLOGIN_FLAG = 0x05;
+const MLDSA65_FLAG = 0x07;
 
 /** Verifies a certificate's wallet signature. */
 export type CertificateVerifier = (cert: MlsDeviceCertificate) => Promise<MlsCertificateStatus>;
@@ -31,10 +33,13 @@ export type CertificateVerifier = (cert: MlsDeviceCertificate) => Promise<MlsCer
  */
 export type ZkLoginVerifyHook = (message: Uint8Array, signatureHex: string, wallet: string) => Promise<boolean>;
 
+export type AddressAliasHook = (owner: string, alias: string) => Promise<boolean>;
+
 export interface CertificateVerifierOptions {
 	verifyZkLogin?: ZkLoginVerifyHook;
 	/** Current chain epoch; tells an expired zkLogin proof (`unknown`) from a bad one (`invalid`). */
 	currentEpoch?: () => Promise<bigint>;
+	isAlias?: AddressAliasHook;
 }
 
 /** zkLogin: the proof's (iss, addressSeed) must hash to the certified wallet. Local, no network. */
@@ -99,6 +104,36 @@ async function verifyEd25519(cert: MlsDeviceCertificate, message: Uint8Array): P
 		return ok && key.toMySoAddress().toLowerCase() === cert.wallet.toLowerCase() ? 'valid' : 'invalid';
 	} catch {
 		return 'invalid';
+	}
+}
+
+async function verifyMlDsa65(
+	cert: MlsDeviceCertificate,
+	message: Uint8Array,
+	options: CertificateVerifierOptions,
+): Promise<MlsCertificateStatus> {
+	let keyAddress: string;
+	try {
+		const flagged = fromHex(cert.signer_key);
+		if (flagged[0] !== MLDSA65_FLAG) return 'invalid';
+		const raw = flagged.slice(1);
+		const key = new MLDSA65PublicKey(raw);
+		const sig = fromHex(cert.sig);
+		const serialized = new Uint8Array(1 + sig.length + raw.length);
+		serialized.set([MLDSA65_FLAG], 0);
+		serialized.set(sig, 1);
+		serialized.set(raw, 1 + sig.length);
+		if (!(await key.verifyPersonalMessage(message, toBase64(serialized)))) return 'invalid';
+		keyAddress = normalizeMySoAddress(key.toMySoAddress());
+	} catch {
+		return 'invalid';
+	}
+	if (keyAddress === normalizeMySoAddress(cert.wallet)) return 'valid';
+	if (!options.isAlias) return 'unknown';
+	try {
+		return (await options.isAlias(cert.wallet, keyAddress)) ? 'valid' : 'invalid';
+	} catch {
+		return 'unknown';
 	}
 }
 
@@ -193,6 +228,7 @@ export function createCertificateVerifier(
 			return 'invalid';
 		}
 		if (cert.signer_key === MULTISIG_PUBLIC_KEY_HEX) return verifyMultisig(cert, message, opts);
+		if (cert.signer_key.toLowerCase().startsWith('07')) return verifyMlDsa65(cert, message, opts);
 		return cert.signer_key === '05' ? verifyZkLogin(cert, message, opts) : verifyEd25519(cert, message);
 	};
 }
