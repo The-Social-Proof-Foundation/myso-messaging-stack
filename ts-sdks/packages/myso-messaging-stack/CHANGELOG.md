@@ -1,5 +1,11 @@
 # @socialproof/myso-messaging-stack
 
+## 0.5.0
+
+### Minor Changes
+
+- d6c28c3: Add public group chats, the `mentions` notification mode, and ML-DSA-65 message signing
+
 ## 0.4.0
 
 ### Minor Changes
