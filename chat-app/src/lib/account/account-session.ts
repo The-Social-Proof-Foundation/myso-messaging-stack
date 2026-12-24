@@ -21,7 +21,6 @@ import { deriveMessagingKemKey, type MessagingKemKey } from './messaging-kem';
 import {
   accountMultisig,
   clearStoredAccount,
-  isPhraseMember,
   PHRASE_DERIVATION_PATH,
   PRIVATE_KEYS_DERIVATION_PATH,
   socialAccountPublicKey,
@@ -47,6 +46,7 @@ import {
   WEK_INFO,
   type EncryptedVault,
 } from './vault';
+import { aliasesObjectIdIfRotated, isRotatedKey, keyBelongsToAccount } from './phrase-alias';
 
 export type ChatAccountStatus = 'none' | 'locked' | 'unlocked';
 
@@ -162,9 +162,30 @@ export function socialAccountSigner(stored: StoredAccount, key: Keypair): Keypai
   });
 }
 
+/**
+ * A rotated phrase key as the account's signer. It is an on-chain alias of the account, so it signs
+ * on its own (no multisig wrap) while the sender stays the account; the relayer and the chain accept
+ * an alias's signature for the account it aliases.
+ */
+function rotatedKeySigner(stored: StoredAccount, key: Keypair): Keypair {
+  const address = stored.address.toLowerCase();
+  return new Proxy(key, {
+    get(target, prop, receiver) {
+      if (prop === 'toMySoAddress') return () => address;
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
 function setUnlocked(stored: StoredAccount, keys: PhraseKeys): void {
   phrase = keys;
-  signer = stored.kind === 'phrase' ? keys.accountKey : socialAccountSigner(stored, keys.accountKey);
+  signer =
+    stored.kind === 'phrase'
+      ? keys.accountKey
+      : isRotatedKey(stored, keys.accountKey)
+        ? rotatedKeySigner(stored, keys.accountKey)
+        : socialAccountSigner(stored, keys.accountKey);
   kemKey = deriveMessagingKemKey(decodeMySoPrivateKey(keys.privateKeysKey.getSecretKey()).secretKey);
   notify();
 }
@@ -237,10 +258,10 @@ function adoptSessionToken(token: string | undefined): void {
 }
 
 async function uploadVault(accessToken: string, stored: StoredAccount, mnemonic: string, key: Keypair): Promise<void> {
-  await putVault(accessToken, await sealMnemonicVault(stored.address, mnemonic, PHRASE_DERIVATION_PATH), key);
+  await putVault(accessToken, await sealMnemonicVault(stored.address, mnemonic, PHRASE_DERIVATION_PATH), key, stored);
 }
 
-async function putVault(accessToken: string, record: EncryptedVault, key: Keypair): Promise<void> {
+async function putVault(accessToken: string, record: EncryptedVault, key: Keypair, stored: StoredAccount): Promise<void> {
   const headers = { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' };
   const challenge = await fetch(`${saltApi()}/wallet-vault/challenge`, { method: 'POST', headers });
   if (!challenge.ok) throw new Error('Could not start the vault upload.');
@@ -253,7 +274,7 @@ async function putVault(accessToken: string, record: EncryptedVault, key: Keypai
   const put = await fetch(`${saltApi()}/wallet-vault`, {
     method: 'PUT',
     headers,
-    body: JSON.stringify({ ...record, nonce, signature }),
+    body: JSON.stringify({ ...record, nonce, signature, aliasesObjectId: aliasesObjectIdIfRotated(stored, key) }),
   });
   if (!put.ok) throw new Error('Could not store the encrypted account vault.');
 }
@@ -322,7 +343,8 @@ export async function prepareChatAccount(addressSeed: string): Promise<ChatAccou
   if (!phrase) {
     const mnemonic = await readDeviceMnemonic().catch(() => null);
     const keys = mnemonic ? derivePhraseKeys(mnemonic) : null;
-    if (keys && isPhraseMember(stored, keys.accountKey)) {
+    // A replaced phrase is an on-chain alias of the account, not its multisig member.
+    if (keys && (await keyBelongsToAccount(stored, keys.accountKey))) {
       setUnlocked(stored, keys);
       return 'unlocked';
     }
@@ -367,7 +389,7 @@ async function savePasskeyToVault(
   );
   try {
     if ((await openVault(record, wek)).mnemonic !== mnemonic) throw new Error('The vault holds a different phrase.');
-    await putVault(accessToken, await withPasskeyWrap(record, wek, passkey.prfOutput, passkey.credentialId), key);
+    await putVault(accessToken, await withPasskeyWrap(record, wek, passkey.prfOutput, passkey.credentialId), key, stored);
   } finally {
     wek.fill(0);
   }
@@ -385,7 +407,9 @@ export async function unlockChatAccountWithPhrase(input: string, savePasskey = f
     throw new AccountUnlockError("This isn't a valid recovery phrase. Check the words and their order.");
   }
   const keys = derivePhraseKeys(mnemonic);
-  if (!isPhraseMember(stored, keys.accountKey)) throw new AccountUnlockError("This phrase doesn't match your account.");
+  if (!(await keyBelongsToAccount(stored, keys.accountKey))) {
+    throw new AccountUnlockError("This phrase doesn't match your account.");
+  }
   if (savePasskey) {
     const passkey = await enrollVaultPasskey(stored.address);
     if (passkey) {
@@ -481,7 +505,7 @@ export async function adoptChatPhraseSignIn(result: {
   const response = await fetch(`${saltApi()}/account`, { headers: { Authorization: `Bearer ${result.accessToken}` } });
   if (!response.ok) throw new AccountUnlockError('Could not load your account.');
   const stored = toStored((await response.json()) as AccountResponse);
-  if (!verifyAccountMembers(stored) || !isPhraseMember(stored, keys.accountKey)) {
+  if (!verifyAccountMembers(stored) || !(await keyBelongsToAccount(stored, keys.accountKey))) {
     throw new AccountUnlockError("This account doesn't match its keys.");
   }
   await enrollDeviceMnemonic(result.mnemonic.trim());
@@ -522,7 +546,8 @@ export async function resumeChatPhraseSession(): Promise<ChatAccountStatus> {
   if (!phrase) {
     const mnemonic = await readDeviceMnemonic().catch(() => null);
     const keys = mnemonic ? derivePhraseKeys(mnemonic) : null;
-    if (keys && isPhraseMember(stored, keys.accountKey)) {
+    // A replaced phrase is an on-chain alias of the account, not its multisig member.
+    if (keys && (await keyBelongsToAccount(stored, keys.accountKey))) {
       setUnlocked(stored, keys);
       return 'unlocked';
     }
