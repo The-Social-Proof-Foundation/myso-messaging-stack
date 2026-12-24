@@ -4,7 +4,7 @@ import {ArrowRight, ArrowUpDown, Check} from 'lucide-react';
 
 import {Dialog} from '../Dialog';
 import {TxStatusOverlay} from '../TxStatusOverlay';
-import {useAgentActions, useAiCreditBalance} from '../../hooks/agents';
+import {useAgentActions, useAiCreditBalanceId} from '../../hooks/agents';
 import {formatMistAmount, parseMysoToMist} from '../../lib/agents/format';
 import {useGraphQLClient} from '../../contexts/MessagingClientContext';
 import {useMySocialAuth} from '../../contexts/MySocialAuthContext';
@@ -97,7 +97,7 @@ export function CreditAmountDialog({
   creditMist,
 }: Readonly<CreditAmountDialogProps>) {
   const actions = useAgentActions();
-  const credit = useAiCreditBalance();
+  const {balanceId, isPending: balancePending, isError: balanceError} = useAiCreditBalanceId();
   const queryClient = useQueryClient();
   const graphql = useGraphQLClient();
   const {keypair} = useMySocialAuth();
@@ -193,9 +193,15 @@ export function CreditAmountDialog({
     return mist != null && mist > 0n ? mist : null;
   }
 
+  function missingBalanceMessage(): string {
+    if (balanceError) return "Couldn't load your AI credit balance. Try again in a moment.";
+    if (balancePending) return 'Your AI credit balance is still loading. Try again in a moment.';
+    return 'No AI credit balance yet.';
+  }
+
   function review() {
-    if (!credit.data?.balance.balance_id) {
-      setError('No AI credit balance yet.');
+    if (!balanceId) {
+      setError(missingBalanceMessage());
       return;
     }
     if (!enteredMist()) {
@@ -207,7 +213,6 @@ export function CreditAmountDialog({
   }
 
   const reviewMist = stage === 'review' ? enteredMist() : null;
-  const balanceId = credit.data?.balance.balance_id ?? null;
 
   useEffect(() => {
     if (stage !== 'review' || !reviewMist || !balanceId || !keypair) {
@@ -242,10 +247,10 @@ export function CreditAmountDialog({
   }, [stage, reviewMist, balanceId, keypair, graphql, isWithdraw]);
 
   async function submit() {
-    const id = credit.data?.balance.balance_id;
+    const id = balanceId;
     const mist = enteredMist();
     if (!id) {
-      setError('No AI credit balance yet.');
+      setError(missingBalanceMessage());
       return;
     }
     if (!mist) {

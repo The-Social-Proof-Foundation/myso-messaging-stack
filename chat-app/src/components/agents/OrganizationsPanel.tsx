@@ -23,7 +23,7 @@ import {SocialServerError} from '../../lib/agents/social-api';
 import {useAuthenticatedAddress} from '../../contexts/MySocialAuthContext';
 import {
   useAgentActions,
-  useAiCreditBalance,
+  useAiCreditBalanceId,
   useMemoryAccount,
   useOrganization,
   useOrganizations,
@@ -131,7 +131,7 @@ function OrganizationDetail({organizationId}: Readonly<{organizationId: string}>
   const account = useMemoryAccount();
   const org = useOrganization(organizationId);
   const agents = useAllSubAgents();
-  const credit = useAiCreditBalance();
+  const {balanceId: creditBalanceId} = useAiCreditBalanceId();
   const actions = useAgentActions();
 
   const [invitee, setInvitee] = useState('');
@@ -621,13 +621,13 @@ function OrganizationDetail({organizationId}: Readonly<{organizationId: string}>
               trailing={
                 <span className="flex shrink-0 items-center gap-2">
                   <QuietChip>{titleizeStatus(item.status)}</QuietChip>
-                  {credit.data && item.status !== 'approved' ? (
+                  {creditBalanceId && item.status !== 'approved' ? (
                     <button
                       type="button"
                       onClick={() =>
                         void run('approve', () =>
                           actions.approveSpend({
-                            balanceId: credit.data!.balance.balance_id,
+                            balanceId: creditBalanceId,
                             agentObjectId: item.agent_object_id,
                             maxAmountMist:
                               parseMysoToMist(approveMist) ??

@@ -1,6 +1,7 @@
 export {useMemoryAccount} from './useMemoryAccount';
 export {
   useAiCreditBalance,
+  useAiCreditBalanceId,
   useAiCreditConfig,
   useAiCreditReservations,
   useAiCreditUsage,

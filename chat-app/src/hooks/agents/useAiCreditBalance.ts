@@ -13,6 +13,7 @@ import type {PageFetcher} from '../../lib/pagination';
 import {useAuthenticatedAddress, useMySocialAuth} from '../../contexts/MySocialAuthContext';
 import {usePaginatedList} from '../usePaginatedList';
 import {agentKeys} from './query-keys';
+import {useProfileOverview} from './useProfileOverview';
 
 export function useAiCreditBalance() {
   const address = useAuthenticatedAddress();
@@ -22,6 +23,20 @@ export function useAiCreditBalance() {
     queryFn: () => fetchAiCreditBalance(address!, keypair),
     enabled: Boolean(address && keypair),
   });
+}
+
+/**
+ * The signed-in account's `AiCreditBalance` object id, for transactions. Read from the public
+ * profile: the social server's private balance route only accepts single-key wallet signatures, so
+ * it refuses Google/Apple (multisig) accounts and replaced recovery phrases.
+ */
+export function useAiCreditBalanceId() {
+  const overview = useProfileOverview();
+  return {
+    balanceId: overview.data?.aiCreditBalance?.balanceId ?? null,
+    isPending: overview.isPending,
+    isError: overview.isError,
+  };
 }
 
 export function useAiCreditConfig() {

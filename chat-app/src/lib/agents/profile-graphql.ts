@@ -11,6 +11,7 @@ const PROFILE_OVERVIEW_QUERY = `
   query ProfileOverview($address: MySoAddress!) {
     profile(address: $address) {
       aiCreditBalance {
+        balanceId
         credits
         balanceMist
         spentTotalMist
@@ -42,6 +43,8 @@ const PROFILE_OVERVIEW_QUERY = `
 `;
 
 export interface ProfileAiCreditBalance {
+  /** On-chain `AiCreditBalance` object; null only in optimistic data before the profile loads. */
+  balanceId: string | null;
   credits: number | null;
   balanceMist: string | number | null;
   spentTotalMist: string | number | null;
@@ -97,6 +100,7 @@ export function withCreditBalanceDelta(
   const nextMist = mistBigint(balance?.balanceMist) + deltaMist;
   return {
     aiCreditBalance: {
+      balanceId: balance?.balanceId ?? null,
       credits: balance?.credits ?? null,
       balanceMist: (nextMist < 0n ? 0n : nextMist).toString(),
       spentTotalMist: balance?.spentTotalMist ?? null,

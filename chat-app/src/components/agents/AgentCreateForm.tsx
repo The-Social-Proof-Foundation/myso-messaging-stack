@@ -6,7 +6,7 @@ import {parseMysoToMist} from '../../lib/agents/format';
 import type {SubAgentRow} from '../../lib/agents/social-api';
 import {
   useAgentActions,
-  useAiCreditBalance,
+  useAiCreditBalanceId,
   useMemoryAccount,
   useOrganizations,
 } from '../../hooks/agents';
@@ -51,7 +51,7 @@ export function AgentCreateForm({
   const queryClient = useQueryClient();
   const orgs = useOrganizations(true, {enabled});
   const agents = useAllSubAgents({enabled});
-  const credit = useAiCreditBalance();
+  const {balanceId: creditBalanceId} = useAiCreditBalanceId();
   const actions = useAgentActions();
   const vault = useAgentVault();
   const [grantDialogOpen,setGrantDialogOpen] = useState(false);
@@ -128,11 +128,11 @@ export function AgentCreateForm({
     if (!trimmed) return undefined;
     const budgetMist = parseMysoToMist(trimmed);
     if (budgetMist == null) throw new Error('Enter the budget as a MySo amount, like 100.');
-    if (!credit.data) {
+    if (!creditBalanceId) {
       throw new Error('AI credits are still loading, so this budget cannot be saved yet. Wait a moment and try again.');
     }
     return {
-      balanceId: credit.data.balance.balance_id,
+      balanceId: creditBalanceId,
       budgetMist,
       dailyCapMist: null,
       monthlyCapMist: null,

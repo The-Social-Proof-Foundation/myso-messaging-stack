@@ -18,7 +18,7 @@ import {SocialServerError} from '../../lib/agents/social-api';
 import {useAuthenticatedAddress} from '../../contexts/MySocialAuthContext';
 import {
   useAgentActions,
-  useAiCreditBalance,
+  useAiCreditBalanceId,
   useMemoryAccount,
   useOrganization,
   useOrgAuditLogs,
@@ -299,7 +299,7 @@ function ApprovalsTool({organizationId}: Readonly<{organizationId: string}>) {
   const [approveMist, setApproveMist] = useState('1');
   const filters = useMemo(() => ({approvalStatus: status || undefined, activeOnly: false}), [status]);
   const approvals = useOrgSpendApprovals(organizationId, filters);
-  const credit = useAiCreditBalance();
+  const {balanceId: creditBalanceId} = useAiCreditBalanceId();
   const {actions, busy, error, run} = useOrgRun();
   const org = useOrganization(organizationId);
   const loading = approvals.isInitialLoading;
@@ -331,7 +331,7 @@ function ApprovalsTool({organizationId}: Readonly<{organizationId: string}>) {
             title={truncateAddress(item.agent_object_id)}
             meta={<span>Requested <MysoAmount amount={formatMistAmount(item.requested_amount_mist)} /></span>}
             trailing={
-              credit.data && item.status !== 'approved' ? (
+              creditBalanceId && item.status !== 'approved' ? (
                 <button
                   type="button"
                   className={buttonClass}
@@ -339,7 +339,7 @@ function ApprovalsTool({organizationId}: Readonly<{organizationId: string}>) {
                   onClick={() =>
                     void run('approve', () =>
                       actions.approveSpend({
-                        balanceId: credit.data!.balance.balance_id,
+                        balanceId: creditBalanceId,
                         agentObjectId: item.agent_object_id,
                         maxAmountMist: parseMysoToMist(approveMist) ?? BigInt(item.requested_amount_mist ?? 0),
                         expiresAtMs: Date.now() + 24 * 60 * 60 * 1000,
