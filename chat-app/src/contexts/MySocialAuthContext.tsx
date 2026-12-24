@@ -70,6 +70,7 @@ import {
   ZKLOGIN_PROOF_EXPIRED_EVENT,
   clearZkLoginSessionMemory,
   isZkLoginAccount,
+  isZkLoginKeypair,
   restoreZkLoginSignerStatus,
   resumePendingZkLogin,
   sessionLooksLikeZkLogin,
@@ -168,7 +169,7 @@ export function MySocialAuthProvider({
   const [accountPreparing, setAccountPreparing] = useState(false);
   const [accountError, setAccountError] = useState<string | null>(null);
   const [accountNonce, setAccountNonce] = useState(0);
-  const isZkBase = Boolean(baseKeypair && baseKeypair === zkLoginEphemeralKeypair());
+  const isZkBase = Boolean(baseKeypair && isZkLoginKeypair(baseKeypair));
   const isPhraseSession = Boolean(session) && isChatPhraseSession();
   const keypair =
     isZkBase || isPhraseSession ? (accountStatus === 'unlocked' ? chatAccountSigner() : null) : baseKeypair;

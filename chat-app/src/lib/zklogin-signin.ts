@@ -109,6 +109,7 @@ const proofRecoveredListeners = new Set<() => void>();
 
 let pending: Pending | null = null;
 let current: ZkSession | null = null;
+const zkLoginKeypairs = new WeakSet<Keypair>();
 let proofInFlight = false;
 let proofGaveUp = false;
 /** Why the last sign-in in this tab stopped, so the session teardown can say so instead of "expired". */
@@ -197,7 +198,13 @@ export function isZkLoginAccount(): boolean {
 }
 
 export function zkLoginEphemeralKeypair(): Ed25519Keypair | null {
+  if (current) zkLoginKeypairs.add(current.ephemeral);
   return current?.ephemeral ?? null;
+}
+
+/** Whether `keypair` came from {@link zkLoginEphemeralKeypair}, even if the session was reloaded or dropped since. */
+export function isZkLoginKeypair(keypair: Keypair): boolean {
+  return zkLoginKeypairs.has(keypair);
 }
 
 /**
