@@ -1,7 +1,6 @@
 import { useState } from 'react';
 import { createAgentMessagingClient } from '@socialproof/myso-messaging-stack';
 import type { Signer } from '@socialproof/myso/cryptography';
-import type { Ed25519Keypair } from '@socialproof/myso/keypairs/ed25519';
 
 import {useAgentVault} from '../contexts/AgentKeyVaultContext';
 import {fetchSubAgentByObjectId} from '../lib/agents/social-api';
@@ -58,7 +57,7 @@ export function AgentDevSendPanel({
     setStatus(null);
     try {
       const { Ed25519Keypair } = await import('@socialproof/myso/keypairs/ed25519');
-      let agentSigner: Ed25519Keypair;
+      let agentSigner: Signer;
       let subAgentId: string;
       let memoryAccountId: string;
       let identityClass: 0 | 1 | 2 = 1;
