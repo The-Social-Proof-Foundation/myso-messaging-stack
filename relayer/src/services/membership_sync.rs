@@ -28,7 +28,7 @@ use crate::models::workflow_item::{
     WorkflowItemIngest, WorkflowTransitionPatch, ITEM_TYPE_ORG_INVITATION, STATUS_ACTIONED,
     STATUS_DISMISSED, STATUS_EXPIRED,
 };
-use crate::models::{Message, PaidEscrowRecord, SystemType};
+use crate::models::{Message, PaidEscrowRecord, SystemMetadataV1, SystemType};
 use crate::storage::{AgentGroupStore, StorageAdapter, StorageError, WorkflowStore};
 
 use super::agent_group_detector::{
@@ -37,6 +37,7 @@ use super::agent_group_detector::{
 use super::begin_chat_notify::BeginChatNotify;
 use super::event_parser::{
     parse_agent_detection_event, parse_agent_group_created_event, parse_ai_credit_approval_event,
+    parse_escrow_claimed_event,
     parse_follow_changed_event, parse_messaging_config_updated_event, parse_myso_event,
     parse_org_invitation_chain_event, parse_org_memory_permission_chain_event,
     parse_paid_message_sent_event, parse_paid_policy_updated_event, parse_public_group_event,
@@ -1016,6 +1017,22 @@ impl MembershipSyncService {
                 .and_then(|t| t.sender.clone())
                 .unwrap_or_default();
 
+            // Before the membership rows, so a paid chat opens with the payment line on top.
+            for (event_index, event) in events.iter().enumerate() {
+                if let Some(paid) = parse_paid_message_sent_event(event, &self.messaging_package_id)
+                {
+                    self.insert_escrow_message(
+                        &paid.group_id,
+                        &paid.payer,
+                        SystemType::EscrowPaid,
+                        paid.amount,
+                        format!("{tx_digest}:{event_index}:escrow_paid"),
+                        checkpoint_ts,
+                    )
+                    .await;
+                }
+            }
+
             for (event_index, event) in events.iter().enumerate() {
                 if let Some(groups_event) = parse_myso_event(event, &self.groups_package_id) {
                     let group_id = groups_event_group_id(&groups_event);
@@ -1103,6 +1120,20 @@ impl MembershipSyncService {
                             paid.group_id, e
                         );
                     }
+                }
+
+                if let Some(claimed) =
+                    parse_escrow_claimed_event(event, &self.messaging_package_id)
+                {
+                    self.insert_escrow_message(
+                        &claimed.group_id,
+                        &claimed.recipient,
+                        SystemType::EscrowClaimed,
+                        claimed.amount,
+                        format!("{tx_digest}:{event_index}:escrow_claimed"),
+                        checkpoint_ts,
+                    )
+                    .await;
                 }
 
                 // Gate cache refresh from chain truth (avoids stale social-server refetch).
@@ -1446,6 +1477,36 @@ impl MembershipSyncService {
             idempotency_key,
             created_at,
         );
+        self.store_system_message(message).await
+    }
+
+    async fn insert_escrow_message(
+        &self,
+        group_id: &str,
+        member: &str,
+        system_type: SystemType,
+        amount: u64,
+        idempotency_key: String,
+        created_at: chrono::DateTime<Utc>,
+    ) {
+        let mut meta = SystemMetadataV1::new(member, None);
+        meta.amount = Some(amount.to_string());
+        let message = Message::new_system(
+            group_id.to_string(),
+            member.to_string(),
+            system_type,
+            None,
+            idempotency_key,
+            created_at,
+        )
+        .with_metadata(serde_json::json!(meta));
+        self.store_system_message(message).await;
+    }
+
+    async fn store_system_message(&self, message: Message) -> Option<Message> {
+        let group_id = message.group_id.clone();
+        let group_id = group_id.as_str();
+        let system_type = message.system_type;
         match self.storage.create_message(message).await {
             Ok(created) => {
                 info!(

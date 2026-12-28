@@ -615,12 +615,12 @@ pub enum RealtimeEvent {
     PublicMessage(Arc<PublicMessageWireEvent>),
 }
 
-fn is_member_joined_wire(message: &MessageResponse) -> bool {
+fn is_quiet_system_wire(message: &MessageResponse) -> bool {
     message.kind == "system"
         && message
             .system
             .as_ref()
-            .is_some_and(|s| s.system_type == "member_joined")
+            .is_some_and(|s| matches!(s.system_type.as_str(), "member_joined" | "escrow_paid" | "escrow_claimed"))
 }
 
 /// Broadcast fan-out to local WebSocket connections: per-group channels for
@@ -759,7 +759,7 @@ impl RealtimeHub {
         // path and the Postgres LISTEN path (both flow through here).
         // `member_joined` is coalesced via BeginChatNotify (join-only debounce /
         // cancel on first human message) so create+joins+first send is one bump.
-        if !is_member_joined_wire(&message) {
+        if !is_quiet_system_wire(&message) {
             self.publish_user_event(UserFeedEvent::GroupActivity {
                 group_id: group_id.to_string(),
                 latest_order: message.order,

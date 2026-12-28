@@ -11,6 +11,15 @@ import {
 describe('formatSystemMessage', () => {
   const labelFor = (a: string) => (a === '0xabc' ? 'Alice' : a);
 
+  it('formats escrow types', () => {
+    expect(
+      formatSystemMessage({ type: 'escrow_paid', member: '0xabc', amount: '5000000000' }, labelFor),
+    ).toBe('Alice paid +5 MySo');
+    expect(
+      formatSystemMessage({ type: 'escrow_claimed', member: '0xabc' }, labelFor),
+    ).toBe('Alice claimed escrow');
+  });
+
   it('formats known membership types', () => {
     expect(
       formatSystemMessage({ type: 'member_joined', member: '0xabc' }, labelFor),

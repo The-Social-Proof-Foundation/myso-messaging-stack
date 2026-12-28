@@ -220,6 +220,7 @@ pub async fn create_sealed_message(
                         "event",
                         Some(target.as_str()),
                         None,
+                        None,
                     )
                     .await;
                 });
@@ -253,6 +254,7 @@ pub async fn create_sealed_message(
                 &push_kind,
                 None,
                 wire.as_ref(),
+                None,
             )
             .await;
         });

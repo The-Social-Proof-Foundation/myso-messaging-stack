@@ -113,7 +113,7 @@ The message body is **encrypted JSON** (`TokenTransferPayload` / `PaymentRequest
 
 iOS: `PaymentMessageModels.swift`, `ChatPaymentService.swift`, `PaymentBubbleCardView` + `SendFlowSheet(chatPayment:)`. The card *is* the bubble (no gradient chrome); tap a transfer → `TransactionHistoryDetailView`.
 
-v1 `system.type`: `member_joined` | `member_left` | `member_removed`. Unknown types → generic “Group updated” (or hide); do not crash.
+v1 `system.type`: `member_joined` | `member_left` | `member_removed` | `escrow_paid` | `escrow_claimed`. Unknown types → generic “Group updated” (or hide); do not crash.
 
 iOS:
 

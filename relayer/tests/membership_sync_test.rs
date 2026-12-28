@@ -1125,3 +1125,83 @@ async fn public_group_joins_skip_system_messages_and_track_counts() {
     }
     assert_eq!(joined_reason, Some(DiscoveryReason::Joined));
 }
+
+#[tokio::test]
+async fn paid_chat_writes_payment_line_above_joins_and_a_claim_line() {
+    let group = [0x61u8; 32];
+    let payer = [0x01u8; 32];
+    let recipient = [0x02u8; 32];
+    let log_event = |name: &str, bcs_bytes: Vec<u8>| {
+        let mut event = Event::default();
+        event.event_type = Some(format!("{PACKAGE_ID}::message_log::{name}"));
+        event.contents = Some(make_bcs(bcs_bytes));
+        event
+    };
+    let perms = || vec![format!("{PACKAGE_ID}::messaging::MessagingSender")];
+    let paid = bcs::to_bytes(&(group, 0u64, payer, recipient, 5_000_000_000u64, 1u64)).unwrap();
+    let claimed = |total: u64| {
+        bcs::to_bytes(&(group, 0u64, recipient, total, 1u64, 1u64, total - 2, payer, payer, 2u64))
+            .unwrap()
+    };
+
+    let checkpoints = vec![
+        make_checkpoint_response(
+            1,
+            vec![
+                make_member_added_event(PACKAGE_ID, &group, &payer),
+                make_permissions_granted_event(PACKAGE_ID, &group, &payer, perms()),
+                make_member_added_event(PACKAGE_ID, &group, &recipient),
+                make_permissions_granted_event(PACKAGE_ID, &group, &recipient, perms()),
+                log_event("PaidMessageSent", paid),
+            ],
+        ),
+        make_checkpoint_response(2, vec![log_event("PaymentClaimedSettled", claimed(5_000_000_000))]),
+        make_checkpoint_response(
+            3,
+            vec![log_event("PaymentClaimedSettledWithPlatformTreasury", claimed(7_000_000_000))],
+        ),
+    ];
+
+    let addr = start_mock_server(checkpoints).await;
+    let mut config = test_config(&format!("http://{addr}"), PACKAGE_ID);
+    config.messaging_package_id = PACKAGE_ID.to_string();
+    let store: Arc<dyn MembershipStore> = Arc::new(InMemoryMembershipStore::new());
+    let storage = Arc::new(InMemoryStorage::new());
+    let registry = Arc::new(PublicGroupRegistry::new(Arc::new(InMemoryPublicGroupStore::new())));
+    let mut service = new_sync_service_with_parts(
+        &config,
+        store,
+        Arc::new(RealtimeHub::new()),
+        storage.clone(),
+        registry,
+    );
+    service.run_subscription().await.unwrap();
+
+    let group_hex = to_hex_address(&group);
+    let mut timeline = storage.get_messages_by_group(&group_hex, None, None, 100).await.unwrap();
+    timeline.sort_by_key(|m| m.order);
+    let rows: Vec<_> = timeline
+        .into_iter()
+        .map(|m| {
+            let wire: messaging_relayer::handlers::messages::response::MessageResponse = m.into();
+            let system = wire.system.unwrap();
+            (system.system_type, system.member, system.amount)
+        })
+        .collect();
+    let (payer, recipient) = (to_hex_address(&payer), to_hex_address(&recipient));
+    let row = |kind: &str, member: &String, amount: Option<&str>| {
+        (kind.to_string(), member.clone(), amount.map(str::to_string))
+    };
+    assert_eq!(
+        rows,
+        vec![
+            row("escrow_paid", &payer, Some("5000000000")),
+            row("member_joined", &payer, None),
+            row("member_joined", &recipient, None),
+            row("escrow_claimed", &recipient, Some("5000000000")),
+            row("escrow_claimed", &recipient, Some("7000000000")),
+        ]
+    );
+    let activity = storage.get_group_activity(&group_hex, 3).await.unwrap();
+    assert_eq!(activity.unread_count, 0);
+}

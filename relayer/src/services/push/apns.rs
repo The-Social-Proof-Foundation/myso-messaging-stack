@@ -123,6 +123,8 @@ pub fn new_message_payload_json(
 /// APNs rejects payloads over 4096 bytes. Leave headroom for the `aps` block a2 rebuilds.
 const ALERT_PAYLOAD_BUDGET_BYTES: usize = 3800;
 
+const DEFAULT_ALERT_TITLE: &str = "New message";
+
 /// `PUSH_MINIMAL_PAYLOAD=true`: APNs payloads carry only `message_id` + the per-device encrypted
 /// preview, which now holds the group / sender routing. Apple learns nothing about who talks to whom.
 /// Turn on only once every iOS build in use reads routing from the envelope.
@@ -143,14 +145,15 @@ pub fn new_message_alert_payload_json(
     encrypted_notification: Option<&str>,
     message_wire: Option<&Value>,
     attribution: &MessageAttribution,
+    paid_title: Option<&str>,
 ) -> Value {
     if minimal_push_payload() {
-        return minimal_alert_payload_json(message_id, encrypted_notification);
+        return minimal_alert_payload_json(message_id, encrypted_notification, paid_title);
     }
     let mut payload = json!({
         "aps": {
             "alert": {
-                "title": "New message",
+                "title": paid_title.unwrap_or(DEFAULT_ALERT_TITLE),
                 "body": "Open to read"
             },
             "sound": "default",
@@ -162,6 +165,9 @@ pub fn new_message_alert_payload_json(
         "message_kind": message_kind,
         "is_agent_message": attribution.is_agent_message(),
     });
+    if let (Some(title), Some(obj)) = (paid_title, payload.as_object_mut()) {
+        obj.insert("paid_title".to_string(), json!(title));
+    }
     if let Some(envelope) = encrypted_notification {
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("encrypted_notification".to_string(), json!(envelope));
@@ -190,15 +196,22 @@ pub fn new_message_alert_payload_json(
 
 /// Metadata-free alert: no group, sender, kind or message wire — only the opaque id and the
 /// device-sealed preview. The NSE restores routing from the decrypted envelope.
-pub fn minimal_alert_payload_json(message_id: uuid::Uuid, encrypted_notification: Option<&str>) -> Value {
+pub fn minimal_alert_payload_json(
+    message_id: uuid::Uuid,
+    encrypted_notification: Option<&str>,
+    paid_title: Option<&str>,
+) -> Value {
     let mut payload = json!({
         "aps": {
-            "alert": { "title": "New message", "body": "Open to read" },
+            "alert": { "title": paid_title.unwrap_or(DEFAULT_ALERT_TITLE), "body": "Open to read" },
             "sound": "default",
             "mutable-content": 1
         },
         "message_id": message_id.to_string(),
     });
+    if let (Some(title), Some(obj)) = (paid_title, payload.as_object_mut()) {
+        obj.insert("paid_title".to_string(), json!(title));
+    }
     if let (Some(envelope), Some(obj)) = (encrypted_notification, payload.as_object_mut()) {
         obj.insert("encrypted_notification".to_string(), json!(envelope));
     }
@@ -391,6 +404,7 @@ impl ApnsClient {
         encrypted_notification: Option<&str>,
         message_wire: Option<&Value>,
         attribution: &crate::models::MessageAttribution,
+        paid_title: Option<&str>,
     ) -> Result<(), ApnsSendError> {
         if !Self::is_ios_token(token) {
             return Err(ApnsSendError::Other("non-ios platform".to_string()));
@@ -411,6 +425,7 @@ impl ApnsClient {
                     encrypted_notification,
                     message_wire,
                     attribution,
+                    paid_title,
                 )
                 .await
             }
@@ -426,6 +441,7 @@ impl ApnsClient {
                     encrypted_notification,
                     message_wire,
                     attribution,
+                    paid_title,
                 )
                 .await
             }
@@ -581,6 +597,7 @@ impl ApnsClient {
         encrypted_notification: Option<&str>,
         message_wire: Option<&Value>,
         attribution: &crate::models::MessageAttribution,
+        paid_title: Option<&str>,
     ) -> Result<(), ApnsSendError> {
         let body = new_message_alert_payload_json(
             group_id,
@@ -590,9 +607,10 @@ impl ApnsClient {
             encrypted_notification,
             message_wire,
             attribution,
+            paid_title,
         );
         let mut payload = DefaultNotificationBuilder::new()
-            .set_title("New message")
+            .set_title(paid_title.unwrap_or(DEFAULT_ALERT_TITLE))
             .set_body("Open to read")
             .set_mutable_content()
             .set_sound("default")
@@ -671,6 +689,7 @@ impl ApnsClient {
         encrypted_notification: Option<&str>,
         message_wire: Option<&Value>,
         attribution: &crate::models::MessageAttribution,
+        paid_title: Option<&str>,
     ) -> Result<(), ApnsSendError> {
         let url = format!(
             "{}/3/device/{}",
@@ -685,6 +704,7 @@ impl ApnsClient {
             encrypted_notification,
             message_wire,
             attribution,
+            paid_title,
         );
 
         let response = client
@@ -819,7 +839,7 @@ mod tests {
 
     #[test]
     fn minimal_payload_carries_no_routing_metadata() {
-        let payload = minimal_alert_payload_json(uuid::Uuid::nil(), Some("sealed"));
+        let payload = minimal_alert_payload_json(uuid::Uuid::nil(), Some("sealed"), None);
         let obj = payload.as_object().unwrap();
         for leaked in ["group_id", "sender_wallet", "message_kind", "principal_owner", "message", "is_agent_message"] {
             assert!(!obj.contains_key(leaked), "{leaked} must not reach APNs");
@@ -838,11 +858,34 @@ mod tests {
             Some("abc123"),
             None,
             &MessageAttribution::human_message(),
+            None,
         );
         assert_eq!(payload["aps"]["mutable-content"], 1);
         assert!(payload.get("message_unread_count").is_none());
         assert_eq!(payload["encrypted_notification"], "abc123");
         assert!(payload.get("message").is_none());
+    }
+
+    #[test]
+    fn paid_title_replaces_the_default_title() {
+        let title = "New paid message +$0.02";
+        let full = new_message_alert_payload_json(
+            "group-123",
+            uuid::Uuid::nil(),
+            "0xsender",
+            "text",
+            None,
+            None,
+            &MessageAttribution::human_message(),
+            Some(title),
+        );
+        for payload in [full, minimal_alert_payload_json(uuid::Uuid::nil(), None, Some(title))] {
+            assert_eq!(payload["aps"]["alert"]["title"], title);
+            assert_eq!(payload["paid_title"], title);
+        }
+        let plain = minimal_alert_payload_json(uuid::Uuid::nil(), None, None);
+        assert_eq!(plain["aps"]["alert"]["title"], "New message");
+        assert!(plain.get("paid_title").is_none());
     }
 
     #[test]
@@ -856,6 +899,7 @@ mod tests {
             None,
             Some(&wire),
             &MessageAttribution::human_message(),
+            None,
         );
         assert_eq!(payload["message"]["message_id"], "m1");
     }
@@ -871,6 +915,7 @@ mod tests {
             Some("abc123"),
             Some(&wire),
             &MessageAttribution::human_message(),
+            None,
         );
         assert!(payload.get("message").is_none());
         assert_eq!(payload["encrypted_notification"], "abc123");

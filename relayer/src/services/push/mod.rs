@@ -33,6 +33,7 @@ pub struct PushMessage<'a> {
     pub attribution: &'a crate::models::MessageAttribution,
     pub message_kind: &'a str,
     pub message_wire: Option<&'a serde_json::Value>,
+    pub paid_title: Option<&'a str>,
 }
 
 #[derive(Clone)]
@@ -133,6 +134,7 @@ impl PushService {
         message_kind: &str,
         only_recipient: Option<&str>,
         message_wire: Option<&serde_json::Value>,
+        paid_title: Option<&str>,
     ) {
         if !self.is_enabled() || self.apns.is_none() {
             return;
@@ -161,6 +163,7 @@ impl PushService {
             attribution,
             message_kind,
             message_wire,
+            paid_title,
         };
         self.push_to_recipients(
             storage,
@@ -191,6 +194,7 @@ impl PushService {
             attribution,
             message_kind,
             message_wire,
+            paid_title,
         } = *message;
         if !self.is_enabled() {
             return;
@@ -351,6 +355,7 @@ impl PushService {
                                     encrypted_notification,
                                     message_wire,
                                     attribution,
+                                    paid_title,
                                 )
                                 .await
                             }
@@ -408,6 +413,7 @@ impl PushService {
                                     encrypted_notification: encrypted_notification.clone(),
                                     message_wire: message_wire.as_deref().cloned(),
                                     attribution: attribution.clone(),
+                                    paid_title: paid_title.map(str::to_string),
                                 }
                             } else {
                                 PushRetryJob::NewMessage {
@@ -561,6 +567,7 @@ impl PushService {
                 encrypted_notification,
                 message_wire,
                 attribution,
+                paid_title,
             } => {
                 apns.send_new_message_alert(
                     token,
@@ -571,6 +578,7 @@ impl PushService {
                     encrypted_notification.as_deref(),
                     message_wire.as_ref(),
                     attribution,
+                    paid_title.as_deref(),
                 )
                 .await
             }

@@ -46,6 +46,8 @@ pub enum PushRetryJob {
         encrypted_notification: Option<String>,
         message_wire: Option<serde_json::Value>,
         attribution: MessageAttribution,
+        #[serde(default)]
+        paid_title: Option<String>,
     },
     WorkflowItem {
         item_type: String,
@@ -288,6 +290,7 @@ mod tests {
             encrypted_notification: Some("c2VhbGVk".into()),
             message_wire: Some(serde_json::json!({"v": 2})),
             attribution: MessageAttribution::default(),
+            paid_title: Some("New paid message +$0.02".into()),
         };
         let value = serde_json::to_value(&job).unwrap();
         assert_eq!(value["kind"], "new_message_alert");

@@ -104,6 +104,7 @@ impl BeginChatNotify {
                     "system",
                     None,
                     None,
+                    None,
                 )
                 .await;
         });

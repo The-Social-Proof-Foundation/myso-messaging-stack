@@ -86,13 +86,21 @@ export interface PaymentSendMetadata {
 export type PaymentRequestAction = 'reject' | 'cancel';
 
 /** Known v1 system event types. Unknown future types arrive as plain `string`. */
-export type SystemEventType = 'member_joined' | 'member_left' | 'member_removed' | (string & {});
+export type SystemEventType =
+	| 'member_joined'
+	| 'member_left'
+	| 'member_removed'
+	| 'escrow_paid'
+	| 'escrow_claimed'
+	| (string & {});
 
 /** Typed system event from the relayer (never raw JSON metadata). */
 export interface SystemMessage {
 	type: SystemEventType;
 	member: string;
 	actor?: string | null;
+	/** Escrowed MYSO in MIST (`escrow_*` rows only). */
+	amount?: string | null;
 }
 
 /** A message returned by a {@link RelayerTransport} implementation. */

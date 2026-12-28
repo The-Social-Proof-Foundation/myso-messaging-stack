@@ -133,6 +133,7 @@ pub async fn respond_to_payment_request(
                 MessageKind::RequestPayment.as_str(),
                 Some(recipient.as_str()),
                 None,
+                None,
             )
             .await;
         });

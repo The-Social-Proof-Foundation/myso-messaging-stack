@@ -57,6 +57,7 @@ async fn notify_test_message_to(
             "text",
             only_recipient,
             None,
+            None,
         )
         .await;
 }

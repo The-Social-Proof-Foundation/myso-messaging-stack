@@ -33,6 +33,8 @@ pub struct PaidDmGate {
     pub peer_paid: bool,
     /// Latest escrowed amount behind `peer_paid`, for "reply to claim" UX.
     pub peer_escrow_amount: Option<u64>,
+    /// Escrow the sender paid the recipient, when `paid`.
+    pub paid_amount: Option<u64>,
     /// The recipient already has a stored message in this group — the
     /// conversation is open, so the sender's message is a reply, never gated.
     pub peer_has_messaged: bool,
@@ -80,6 +82,7 @@ pub async fn evaluate_paid_dm_gate(
         paid: false,
         peer_paid: false,
         peer_escrow_amount: None,
+        paid_amount: None,
         peer_has_messaged: false,
         following: None,
         min_cost: None,
@@ -97,20 +100,22 @@ pub async fn evaluate_paid_dm_gate(
         }
 
         // The contract enforced the recipient's minimum at open time, so escrow
-        // existence (min_amount = 0) is sufficient — a later policy increase must
+        // existence (any amount) is sufficient — a later policy increase must
         // not re-lock an already-opened conversation.
-        gate.paid = state
+        let mut own_amount = state
             .storage
-            .has_paid_escrow(gid, sender, recipient, 0, Some(escrow_validity))
+            .latest_paid_escrow_amount(gid, sender, recipient, Some(escrow_validity))
             .await?;
-        if !gate.paid {
+        if own_amount.is_none() {
             if let Some(principal) = principal_owner {
-                gate.paid = state
+                own_amount = state
                     .storage
-                    .has_paid_escrow(gid, principal, recipient, 0, Some(escrow_validity))
+                    .latest_paid_escrow_amount(gid, principal, recipient, Some(escrow_validity))
                     .await?;
             }
         }
+        gate.paid = own_amount.is_some();
+        gate.paid_amount = own_amount.map(|a| a.max(0) as u64);
 
         // Reply exemption: the peer opened this conversation, either by paying
         // the sender (or principal) or by having a stored message in the group.

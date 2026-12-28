@@ -120,6 +120,8 @@ pub enum SystemType {
     MemberJoined,
     MemberLeft,
     MemberRemoved,
+    EscrowPaid,
+    EscrowClaimed,
 }
 
 impl SystemType {
@@ -128,7 +130,13 @@ impl SystemType {
             Self::MemberJoined => "member_joined",
             Self::MemberLeft => "member_left",
             Self::MemberRemoved => "member_removed",
+            Self::EscrowPaid => "escrow_paid",
+            Self::EscrowClaimed => "escrow_claimed",
         }
+    }
+
+    pub fn is_escrow(self) -> bool {
+        matches!(self, Self::EscrowPaid | Self::EscrowClaimed)
     }
 
     pub fn parse(s: &str) -> Option<Self> {
@@ -136,6 +144,8 @@ impl SystemType {
             "member_joined" => Some(Self::MemberJoined),
             "member_left" => Some(Self::MemberLeft),
             "member_removed" => Some(Self::MemberRemoved),
+            "escrow_paid" => Some(Self::EscrowPaid),
+            "escrow_claimed" => Some(Self::EscrowClaimed),
             _ => None,
         }
     }
@@ -154,6 +164,9 @@ pub struct SystemMetadataV1 {
     pub member: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
+    /// Escrowed MYSO in MIST, as a decimal string (`escrow_*` rows only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<String>,
 }
 
 impl SystemMetadataV1 {
@@ -164,6 +177,7 @@ impl SystemMetadataV1 {
             version: Self::VERSION,
             member: member.into(),
             actor,
+            amount: None,
         }
     }
 }
@@ -176,6 +190,8 @@ pub struct SystemMessageWire {
     pub member: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<String>,
 }
 
 impl SystemMessageWire {
@@ -184,6 +200,7 @@ impl SystemMessageWire {
             system_type: system_type.as_str().to_string(),
             member: meta.member.clone(),
             actor: meta.actor.clone(),
+            amount: meta.amount.clone(),
         }
     }
 }

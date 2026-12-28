@@ -682,7 +682,8 @@ impl StorageAdapter for PostgresStorage {
                           WHERE order_num > $2
                             AND sync_status NOT IN ('DELETE_PENDING', 'DELETED')
                             AND COALESCE(kind, 'text') = 'system'
-                            AND COALESCE(system_type, '') <> 'member_joined'
+                            AND COALESCE(system_type, '') NOT IN
+                              ('member_joined', 'escrow_paid', 'escrow_claimed')
                         )
                         + CASE
                             WHEN COUNT(*) FILTER (

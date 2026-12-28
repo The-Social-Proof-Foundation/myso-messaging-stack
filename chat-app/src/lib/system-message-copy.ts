@@ -3,10 +3,13 @@
  * Never persist English on the server — only structured `{ type, member, actor }`.
  */
 
+import { mistToMyso } from './mys-coin';
+
 export type SystemMessageFields = {
   type: string;
   member: string;
   actor?: string | null;
+  amount?: string | null;
 };
 
 /** English join line from display labels: "A and B joined the chat". */
@@ -36,6 +39,12 @@ export function formatSystemMessage(
       return `${label} left the chat`;
     case 'member_removed':
       return `${label} was removed`;
+    case 'escrow_paid':
+      return system.amount
+        ? `${label} paid +${mistToMyso(BigInt(system.amount))} MySo`
+        : `${label} paid`;
+    case 'escrow_claimed':
+      return `${label} claimed escrow`;
     default:
       return 'Group updated';
   }

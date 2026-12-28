@@ -492,7 +492,7 @@ impl StorageAdapter for InMemoryStorage {
             if m.kind == MessageKind::System {
                 if m.system_type == Some(SystemType::MemberJoined) {
                     has_join = true;
-                } else {
+                } else if !m.system_type.is_some_and(SystemType::is_escrow) {
                     other_system += 1;
                 }
             } else {

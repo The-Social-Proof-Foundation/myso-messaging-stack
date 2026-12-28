@@ -339,6 +339,7 @@ pub async fn create_message(
     // Paid-DM gate: a first outbound message from this sender into a DM whose
     // recipient enabled paid messaging requires an indexed on-chain escrow
     // (authoritative chain state — mirrors messaging::assert_paid_open_allowed).
+    let mut paid_amount: Option<u64> = None;
     if state.message_gate.is_enabled() {
         if let Some(peer_addr) = dm_peer.as_deref() {
             let gate = crate::handlers::dm_gate::evaluate_paid_dm_gate(
@@ -356,6 +357,7 @@ pub async fn create_message(
                     recipient: peer_addr.to_string(),
                 });
             }
+            paid_amount = gate.paid_amount;
         }
     }
 
@@ -524,6 +526,7 @@ pub async fn create_message(
                         "event",
                         Some(target.as_str()),
                         None,
+                        None,
                     )
                     .await;
                 });
@@ -554,6 +557,10 @@ pub async fn create_message(
         if skip_push {
             return;
         }
+        let paid_title = match paid_amount {
+            Some(amount) => Some(crate::services::paid_push::paid_message_title(amount).await),
+            None => None,
+        };
         push.notify_new_message(
             &storage,
             &membership,
@@ -566,6 +573,7 @@ pub async fn create_message(
             &push_kind,
             None,
             push_wire.as_ref(),
+            paid_title.as_deref(),
         )
         .await;
     });

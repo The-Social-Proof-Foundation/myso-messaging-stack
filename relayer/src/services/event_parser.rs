@@ -71,6 +71,14 @@ pub struct PaidMessageSentEvent {
     pub created_at_ms: u64,
 }
 
+/// Escrow claim from any `messaging::message_log::PaymentClaimed*` event.
+#[derive(Debug, Clone)]
+pub struct EscrowClaimedEvent {
+    pub group_id: String,
+    pub recipient: String,
+    pub amount: u64,
+}
+
 /// Wallet paid-DM policy change from `messaging::paid_messaging_policy::PaidMessagingPolicyUpdated`.
 #[derive(Debug, Clone)]
 pub struct PaidPolicyUpdatedEvent {
@@ -517,6 +525,17 @@ struct BcsPaidMessageSent {
     created_at_ms: u64,
 }
 
+/// Leading fields shared by every `PaymentClaimed*` event; the fee split that follows differs.
+#[derive(Debug, Deserialize)]
+struct BcsPaymentClaimedPrefix {
+    group_id: BcsMoveObjectId,
+    _seq: u64,
+    recipient: [u8; 32],
+    amount: u64,
+}
+
+const PAYMENT_CLAIMED_PREFIX_LEN: usize = 32 + 8 + 32 + 8;
+
 #[derive(Debug, Deserialize)]
 struct BcsPaidPolicyUpdated {
     wallet: [u8; 32],
@@ -803,6 +822,35 @@ pub fn parse_paid_message_sent_event(
     let contents = event.contents.as_ref()?;
     let bcs_bytes = contents.value.as_ref()?;
     parse_paid_message_sent_bcs(bcs_bytes)
+}
+
+/// Parses the shared prefix of PaymentClaimed, PaymentClaimedSettled and
+/// PaymentClaimedSettledWithPlatformTreasury.
+pub fn parse_escrow_claimed_event(
+    event: &Event,
+    messaging_package_id: &str,
+) -> Option<EscrowClaimedEvent> {
+    let event_type = event.event_type.as_ref()?;
+    if !event_type.contains("::message_log::PaymentClaimed") {
+        return None;
+    }
+    if !is_event_from_package(event_type, messaging_package_id) {
+        return None;
+    }
+    let prefix = event
+        .contents
+        .as_ref()?
+        .value
+        .as_ref()?
+        .get(..PAYMENT_CLAIMED_PREFIX_LEN)?;
+    let event_data: BcsPaymentClaimedPrefix = bcs::from_bytes(prefix)
+        .map_err(|e| warn!("Failed to parse PaymentClaimed BCS: {}", e))
+        .ok()?;
+    Some(EscrowClaimedEvent {
+        group_id: format_object_id(&event_data.group_id),
+        recipient: format_address(event_data.recipient),
+        amount: event_data.amount,
+    })
 }
 
 /// Parses PaidMessagingPolicyUpdated from BCS bytes (gate cache refresh).

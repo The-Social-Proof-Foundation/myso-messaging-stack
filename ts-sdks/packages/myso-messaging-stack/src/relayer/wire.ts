@@ -32,6 +32,7 @@ export interface WireSystemMessage {
 	type: string;
 	member: string;
 	actor?: string | null;
+	amount?: string | null;
 }
 
 export interface WireMessageResponse {
@@ -261,6 +262,7 @@ function parseSystemMessage(wire: WireSystemMessage | null | undefined): SystemM
 		type: wire.type,
 		member: wire.member,
 		actor: wire.actor ?? null,
+		...(wire.amount ? { amount: wire.amount } : {}),
 	};
 }
 

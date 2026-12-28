@@ -23,6 +23,7 @@ pub mod public_moderation;
 pub mod public_online;
 pub mod public_push;
 pub mod notification_push_store;
+pub mod paid_push;
 pub mod push;
 pub mod realtime;
 pub mod share_webhook;
