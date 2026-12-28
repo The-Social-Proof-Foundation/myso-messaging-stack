@@ -1202,6 +1202,6 @@ async fn paid_chat_writes_payment_line_above_joins_and_a_claim_line() {
             row("escrow_claimed", &recipient, Some("7000000000")),
         ]
     );
-    let activity = storage.get_group_activity(&group_hex, 3).await.unwrap();
+    let activity = storage.get_group_activity(&group_hex, 3, "").await.unwrap();
     assert_eq!(activity.unread_count, 0);
 }

@@ -458,6 +458,7 @@ impl StorageAdapter for InMemoryStorage {
         &self,
         group_id: &str,
         after_order: i64,
+        viewer: &str,
     ) -> StorageResult<GroupActivity> {
         use crate::models::{MessageKind, SystemType};
 
@@ -468,6 +469,7 @@ impl StorageAdapter for InMemoryStorage {
 
         let mut latest_order = 0i64;
         let mut human = 0i64;
+        let mut own = 0i64;
         let mut other_system = 0i64;
         let mut has_join = false;
         let mut latest_activity_ms: Option<i64> = None;
@@ -495,13 +497,15 @@ impl StorageAdapter for InMemoryStorage {
                 } else if !m.system_type.is_some_and(SystemType::is_escrow) {
                     other_system += 1;
                 }
+            } else if m.sender_wallet_addr == viewer {
+                own += 1;
             } else {
                 human += 1;
             }
         }
 
         // Joins collapse to one unread when there is no human tip yet.
-        let join_pending = if has_join && human == 0 { 1 } else { 0 };
+        let join_pending = if has_join && human + own == 0 { 1 } else { 0 };
         let unread_count = human + other_system + join_pending;
 
         Ok(GroupActivity {
@@ -597,7 +601,7 @@ impl StorageAdapter for InMemoryStorage {
             return Ok(None);
         }
         let tip = self
-            .get_group_activity(group_id, 0)
+            .get_group_activity(group_id, 0, "")
             .await?
             .latest_order
             .max(0) as u64;
@@ -1067,7 +1071,7 @@ mod tests {
         let storage = InMemoryStorage::new();
 
         // Empty group: zeros.
-        let empty = storage.get_group_activity("group_1", 0).await.unwrap();
+        let empty = storage.get_group_activity("group_1", 0, "").await.unwrap();
         assert_eq!(empty.latest_order, 0);
         assert_eq!(empty.unread_count, 0);
         assert_eq!(empty.latest_activity_ms, None);
@@ -1084,18 +1088,22 @@ mod tests {
             .await
             .unwrap();
 
-        let all = storage.get_group_activity("group_1", 0).await.unwrap();
+        let all = storage.get_group_activity("group_1", 0, "").await.unwrap();
         assert_eq!(all.latest_order, 4);
         assert_eq!(all.unread_count, 4);
         assert!(all.latest_activity_ms.is_some());
 
         // after_order is exclusive: order > 2 leaves orders 3 and 4.
-        let after = storage.get_group_activity("group_1", 2).await.unwrap();
+        let after = storage.get_group_activity("group_1", 2, "").await.unwrap();
         assert_eq!(after.latest_order, 4);
         assert_eq!(after.unread_count, 2);
 
+        let own = storage.get_group_activity("group_1", 0, "0xabc").await.unwrap();
+        assert_eq!(own.latest_order, 4);
+        assert_eq!(own.unread_count, 0);
+
         // Watermark at (or past) the head: zero unread.
-        let head = storage.get_group_activity("group_1", 4).await.unwrap();
+        let head = storage.get_group_activity("group_1", 4, "").await.unwrap();
         assert_eq!(head.unread_count, 0);
         assert_eq!(head.latest_order, 4);
     }
@@ -1116,7 +1124,7 @@ mod tests {
         // Soft-delete the newest message (order 3).
         storage.delete_message(ids[2]).await.unwrap();
 
-        let activity = storage.get_group_activity("group_1", 0).await.unwrap();
+        let activity = storage.get_group_activity("group_1", 0, "").await.unwrap();
         // Order assignment is monotonic — deleted rows keep their slot.
         assert_eq!(activity.latest_order, 3);
         // But deleted messages never count as unread.
@@ -1151,7 +1159,7 @@ mod tests {
             .unwrap();
 
         // Invite / join-only: two joins → one unread.
-        let joins_only = storage.get_group_activity("group_1", 0).await.unwrap();
+        let joins_only = storage.get_group_activity("group_1", 0, "").await.unwrap();
         assert_eq!(joins_only.latest_order, 2);
         assert_eq!(joins_only.unread_count, 1);
 
@@ -1161,7 +1169,7 @@ mod tests {
             .unwrap();
 
         // Beginning of chat: joins + first human → one unread.
-        let with_text = storage.get_group_activity("group_1", 0).await.unwrap();
+        let with_text = storage.get_group_activity("group_1", 0, "").await.unwrap();
         assert_eq!(with_text.latest_order, 3);
         assert_eq!(with_text.unread_count, 1);
 
@@ -1169,7 +1177,7 @@ mod tests {
             .create_message(sample_message("group_1", 11))
             .await
             .unwrap();
-        let two_text = storage.get_group_activity("group_1", 0).await.unwrap();
+        let two_text = storage.get_group_activity("group_1", 0, "").await.unwrap();
         assert_eq!(two_text.unread_count, 2);
 
         // Leave still counts alongside human messages.
@@ -1184,7 +1192,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        let with_leave = storage.get_group_activity("group_1", 0).await.unwrap();
+        let with_leave = storage.get_group_activity("group_1", 0, "").await.unwrap();
         assert_eq!(with_leave.unread_count, 3);
     }
 

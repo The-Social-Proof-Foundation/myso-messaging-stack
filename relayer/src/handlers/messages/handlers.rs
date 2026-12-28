@@ -496,7 +496,7 @@ pub async fn create_message(
                 tracing::warn!("event notification bookkeeping failed: {err}");
             }
             // Wake open inboxes so reaction badges refetch now.
-            if let Ok(activity) = state.storage.get_group_activity(&group_id, i64::MAX).await {
+            if let Ok(activity) = state.storage.get_group_activity(&group_id, i64::MAX, "").await {
                 state
                     .realtime_hub
                     .publish_group_activity(&group_id, activity.latest_order);

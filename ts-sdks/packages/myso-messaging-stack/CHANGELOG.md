@@ -1,5 +1,11 @@
 # @socialproof/myso-messaging-stack
 
+## 0.5.1
+
+### Patch Changes
+
+- Fetch unread counts in batches of 100 groups, so wallets with more than 100 chats get counts
+
 ## 0.5.0
 
 ### Minor Changes

@@ -335,7 +335,7 @@ Batch per-group activity for sidebar badges: exact unread counts + latest order 
 }
 ```
 
-- `unread_count` excludes soft-deleted messages; `latest_order` includes them (order assignment is monotonic).
+- `unread_count` excludes soft-deleted messages and the caller's own messages; `latest_order` includes them (order assignment is monotonic).
 - Groups the wallet cannot read (`MessagingReader`) are silently omitted.
 
 ---

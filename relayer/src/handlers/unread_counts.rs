@@ -2,8 +2,8 @@
 //!
 //! One wallet-authenticated request replaces N per-group message pages: for
 //! each `(group_id, after_order)` item the response carries the group's
-//! highest assigned order and the exact count of non-deleted messages after
-//! the watermark. Groups the wallet cannot read are silently omitted
+//! highest assigned order and the exact count of non-deleted messages from
+//! other senders after the watermark. Groups the wallet cannot read are silently omitted
 //! (membership may lag the chain; clients treat missing entries as unknown).
 
 use axum::extract::State;
@@ -86,7 +86,7 @@ pub async fn post_unread_counts(
 
         let activity = state
             .storage
-            .get_group_activity(&item.group_id, item.after_order)
+            .get_group_activity(&item.group_id, item.after_order, &auth.sender_address)
             .await
             .map_err(ApiError::from)?;
 

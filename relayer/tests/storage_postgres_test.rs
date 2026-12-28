@@ -168,17 +168,21 @@ async fn postgres_group_activity_counts_exclude_deleted() {
         ids.push(created.id);
     }
 
-    let all = storage.get_group_activity(&group_id, 0).await.unwrap();
+    let all = storage.get_group_activity(&group_id, 0, "").await.unwrap();
     assert_eq!(all.latest_order, 3);
     assert_eq!(all.unread_count, 3);
 
+    let own = storage.get_group_activity(&group_id, 0, &sample_message(&group_id, vec![0u8; 15]).sender_wallet_addr).await.unwrap();
+    assert_eq!(own.latest_order, 3);
+    assert_eq!(own.unread_count, 0);
+
     // after_order is exclusive.
-    let after = storage.get_group_activity(&group_id, 2).await.unwrap();
+    let after = storage.get_group_activity(&group_id, 2, "").await.unwrap();
     assert_eq!(after.unread_count, 1);
 
     // Soft-deleted rows keep their order slot but never count as unread.
     storage.delete_message(ids[2]).await.unwrap();
-    let after_delete = storage.get_group_activity(&group_id, 0).await.unwrap();
+    let after_delete = storage.get_group_activity(&group_id, 0, "").await.unwrap();
     assert_eq!(after_delete.latest_order, 3);
     assert_eq!(after_delete.unread_count, 2);
 }

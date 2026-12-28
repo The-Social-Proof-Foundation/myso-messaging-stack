@@ -271,13 +271,15 @@ pub trait StorageAdapter: Send + Sync {
     async fn has_message_from(&self, group_id: &str, sender: &str) -> StorageResult<bool>;
 
     /// Aggregate activity for a group: highest assigned order plus the exact
-    /// count of non-deleted messages with `order > after_order`. Backs the
+    /// count of non-deleted messages with `order > after_order` that `viewer`
+    /// did not send. Backs the
     /// batch `/v1/users/unread-counts` endpoint (one cheap aggregate per group
     /// instead of paging message bodies).
     async fn get_group_activity(
         &self,
         group_id: &str,
         after_order: i64,
+        viewer: &str,
     ) -> StorageResult<GroupActivity>;
 
     // === /v1 group feature mirror (off-chain; complements on-chain MessageLog) ===

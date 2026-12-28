@@ -224,6 +224,8 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
 
 const DEFAULT_POLLING_INTERVAL_MS = 3000;
 
+const UNREAD_COUNTS_BATCH_SIZE = 100;
+
 /**
  * HTTP REST transport for communicating with the off-chain relayer.
  *
@@ -632,6 +634,15 @@ export class HTTPRelayerTransport implements RelayerTransport {
 	}
 
 	async fetchUnreadCounts(params: FetchUnreadCountsParams): Promise<GroupUnreadCount[]> {
+		const rows: GroupUnreadCount[] = [];
+		for (let start = 0; start < params.items.length; start += UNREAD_COUNTS_BATCH_SIZE) {
+			const items = params.items.slice(start, start + UNREAD_COUNTS_BATCH_SIZE);
+			rows.push(...(await this.#fetchUnreadCountsBatch({ ...params, items })));
+		}
+		return rows;
+	}
+
+	async #fetchUnreadCountsBatch(params: FetchUnreadCountsParams): Promise<GroupUnreadCount[]> {
 		const payload = {
 			items: params.items.map((item) => ({
 				group_id: item.groupId,

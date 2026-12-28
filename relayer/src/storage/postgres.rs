@@ -665,6 +665,7 @@ impl StorageAdapter for PostgresStorage {
         &self,
         group_id: &str,
         after_order: i64,
+        viewer: &str,
     ) -> StorageResult<GroupActivity> {
         // Single aggregate on idx_messages_group_order; soft-deleted rows keep
         // their order (latest_order includes them) but are excluded from count.
@@ -677,6 +678,7 @@ impl StorageAdapter for PostgresStorage {
                           WHERE order_num > $2
                             AND sync_status NOT IN ('DELETE_PENDING', 'DELETED')
                             AND COALESCE(kind, 'text') NOT IN ('system', 'event', 'commit')
+                            AND sender_wallet_addr <> $3
                         )
                         + COUNT(*) FILTER (
                           WHERE order_num > $2
@@ -708,6 +710,7 @@ impl StorageAdapter for PostgresStorage {
         )
         .bind(group_id)
         .bind(after_order)
+        .bind(viewer)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| StorageError::OperationFailed(e.to_string()))?;

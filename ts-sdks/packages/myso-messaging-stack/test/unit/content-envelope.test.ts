@@ -182,7 +182,7 @@ describe('client content envelope v2', () => {
 	}
 
 	it('v2 group: reactions are encrypted events pushed only to the author', async () => {
-		const { client, transport, sent } = fixture('v2');
+		const { client, sent } = fixture('v2');
 		const signer = Ed25519Keypair.generate();
 		const author = '0x' + '99'.repeat(32);
 		await client.addReaction({

@@ -986,6 +986,35 @@ describe('HTTPRelayerTransport', () => {
 			]);
 			expect(body.sender_address).toBe(defaultKeypair.toMySoAddress());
 		});
+
+		it('splits more than 100 groups into batches and merges the rows', async () => {
+			const transport = new HTTPRelayerTransport({
+				relayerUrl: MOCK_RELAYER_URL,
+				apiPrefix: '/v1',
+				fetch: mockFetch,
+			});
+			mockFetch.mockImplementation(async (_url, init) => {
+				const { items } = JSON.parse(init?.body as string);
+				return new Response(
+					JSON.stringify({
+						items: items.map((item: { group_id: string }) => ({
+							group_id: item.group_id,
+							latest_order: 1,
+							unread_count: 1,
+						})),
+					}),
+					{ status: 200 },
+				);
+			});
+			const items = Array.from({ length: 250 }, (_, i) => ({ groupId: `0x${i}`, afterOrder: 0 }));
+
+			const rows = await transport.fetchUnreadCounts({ signer: defaultKeypair, items });
+
+			expect(rows.map((row) => row.groupId)).toEqual(items.map((item) => item.groupId));
+			expect(
+				mockFetch.mock.calls.map(([, init]) => JSON.parse(init?.body as string).items.length),
+			).toEqual([100, 100, 50]);
+		});
 	});
 
 	describe('read-state CAS', () => {
