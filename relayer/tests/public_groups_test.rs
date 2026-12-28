@@ -80,6 +80,13 @@ fn app_with_social_server(social_server: Option<String>) -> (Router, AppState, A
         internal_sync_secret: Some(REVIEW_SECRET.into()),
         ..Config::default()
     };
+    app_with_config(config, social_server)
+}
+
+fn app_with_config(
+    config: Config,
+    social_server: Option<String>,
+) -> (Router, AppState, Arc<InMemoryMembershipStore>) {
     let membership = Arc::new(InMemoryMembershipStore::new());
     let (sync_tx, _rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let mut state = AppState::new_for_tests(
@@ -410,6 +417,17 @@ async fn slow_mode_and_announcements_only() {
     assert_eq!(body["code"], "ANNOUNCEMENTS_ONLY");
     let (status, _) = send(&app, signed_post(&alice, "/v1/public-messages", &post_body(&alice, "news"))).await;
     assert_eq!(status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn public_reads_are_not_found_when_public_groups_are_off() {
+    let (app, _, _) = app_with_config(Config::default(), None);
+    let by_id = format!("/v1/public-groups/{GROUP}");
+    for path in ["/v1/public-groups", by_id.as_str(), "/v1/public-groups/by-handle/rust"] {
+        let (status, body) = send(&app, get(path)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(body["code"], "NOT_FOUND", "{path}");
+    }
 }
 
 #[tokio::test]

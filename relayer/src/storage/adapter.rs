@@ -265,7 +265,7 @@ pub trait StorageAdapter: Send + Sync {
         validity: Option<PaidEscrowValidityFilter>,
     ) -> StorageResult<Option<i64>>;
 
-    /// True when `sender` has at least one stored message in the group.
+    /// True when `sender` has at least one stored non-system, non-commit message in the group.
     /// Backs the paid-DM gate's "first outbound message from this sender" check —
     /// deliberately per-sender, NOT total conversation message count.
     async fn has_message_from(&self, group_id: &str, sender: &str) -> StorageResult<bool>;

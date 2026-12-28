@@ -298,7 +298,7 @@ Genesis config for paid PTBs: `MESSAGING_CONFIG_ID` (shared `MessagingConfig`) p
 | Scenario | Expected |
 |----------|----------|
 | 1:1 stranger + policy | Empty cost line → Confirm & Pay → `openPaidDm` → message lands |
-| 1:1 when **I follow** them | Free create, no payment sheet |
+| 1:1 when **they follow** me | Free create, no payment sheet |
 | 1:1 no policy | Free create, no payment sheet |
 | Group 2+ peers | Free `createAndShare`, empty state “Group chat”, no sheet |
 | Cancel confirm | Draft preserved, optimistic bubble removed, no chain create |
@@ -309,7 +309,7 @@ Genesis config for paid PTBs: `MESSAGING_CONFIG_ID` (shared `MessagingConfig`) p
 | I paid, ≥ TTL, still `escrowed` | Details shows refund; `refund_paid_escrow` with indexer `seq` |
 | Peer claimed / I refunded | Details hides refund (`status` ≠ `escrowed`) |
 
-Protocol source of truth: [`PaidMessaging.md`](./PaidMessaging.md). Follow exemption is **sender follows recipient** (not the reverse).
+Protocol source of truth: [`PaidMessaging.md`](./PaidMessaging.md). Follow exemption is **recipient follows sender** (not the reverse).
 
 ### Chat tab lifecycle
 

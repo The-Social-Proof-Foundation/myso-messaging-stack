@@ -3,8 +3,8 @@
 //!
 //! Mirrors on-chain `messaging::assert_paid_open_allowed` for free-message delivery:
 //! the gate only applies to a conversation nobody has opened yet (on-chain
-//! `next_seq == 0` semantics). A first outbound message from a non-follower into a
-//! 1:1 DM whose recipient has paid messaging enabled requires an indexed
+//! `next_seq == 0` semantics). A first outbound message into a 1:1 DM whose
+//! recipient has paid messaging enabled and does not follow the sender requires an indexed
 //! `PaidMessageSent` escrow — but replies are always free: once the peer has paid
 //! the sender (or has any stored message in the group), the conversation is open
 //! and the reply must not be charged.
@@ -36,7 +36,7 @@ pub struct PaidDmGate {
     /// The recipient already has a stored message in this group — the
     /// conversation is open, so the sender's message is a reply, never gated.
     pub peer_has_messaged: bool,
-    /// Sender's social identity follows the recipient. `None` when the evaluation
+    /// Recipient follows the sender's social identity. `None` when the evaluation
     /// short-circuited before the follow lookup.
     pub following: Option<bool>,
     /// Recipient's required minimum escrow (policy enabled + min set), else `None`.
@@ -141,7 +141,7 @@ pub async fn evaluate_paid_dm_gate(
     let social_identity = principal_owner.unwrap_or(sender);
     let following = state
         .message_gate
-        .is_following(social_identity, recipient)
+        .is_following(recipient, social_identity)
         .await
         .map_err(|e| ApiError::Internal(format!("Paid-DM gate unavailable: {}", e)))?;
     gate.following = Some(following);

@@ -589,7 +589,7 @@ export interface DmGateResult {
 	allowed: boolean;
 	reason: DmGateReason | null;
 	blocked: boolean;
-	/** Sender follows the recipient (payment never required for followers). */
+	/** Recipient follows the sender (payment is not required). */
 	following: boolean;
 	/** An on-chain escrow from the sender to the recipient is already indexed. */
 	paid: boolean;

@@ -647,7 +647,11 @@ impl StorageAdapter for PostgresStorage {
 
     async fn has_message_from(&self, group_id: &str, sender: &str) -> StorageResult<bool> {
         let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE group_id = $1 AND sender_wallet_addr = $2)",
+            r#"SELECT EXISTS(
+                 SELECT 1 FROM messages
+                 WHERE group_id = $1 AND sender_wallet_addr = $2
+                   AND COALESCE(kind, 'text') NOT IN ('system', 'commit')
+               )"#,
         )
         .bind(group_id)
         .bind(sender)

@@ -345,7 +345,7 @@ export class PaidMessagingClient {
 	 * was created without payment, or a follow was later removed).
 	 *
 	 * Runs the same on-chain checks as `openPaidDm` (`send_paid_message_digest`):
-	 * DM metadata, first paid send, not-following, recipient minimum. After the
+	 * DM metadata, first paid send, recipient not following sender, recipient minimum. After the
 	 * transaction lands and the relayer indexes `PaidMessageSent`, retry the send.
 	 */
 	/**

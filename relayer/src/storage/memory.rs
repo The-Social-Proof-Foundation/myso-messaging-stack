@@ -444,9 +444,14 @@ impl StorageAdapter for InMemoryStorage {
             .messages
             .read()
             .map_err(|e| StorageError::OperationFailed(format!("Lock poisoned: {}", e)))?;
-        Ok(messages
-            .values()
-            .any(|m| m.group_id == group_id && m.sender_wallet_addr == sender))
+        Ok(messages.values().any(|m| {
+            m.group_id == group_id
+                && m.sender_wallet_addr == sender
+                && !matches!(
+                    m.kind,
+                    crate::models::MessageKind::System | crate::models::MessageKind::Commit
+                )
+        }))
     }
 
     async fn get_group_activity(

@@ -3,9 +3,11 @@
 use std::sync::Arc;
 
 use axum::{
+    http::StatusCode,
     middleware,
+    response::{IntoResponse, Response},
     routing::{delete, get, post, put},
-    Router,
+    Json, Router,
 };
 use tower_http::cors::{Any, CorsLayer};
 use tracing::info;
@@ -600,9 +602,21 @@ pub fn build_router(app_state: AppState, auth_state: AuthState, config: &Config)
         .allow_methods(Any)
         .allow_headers(Any);
 
+    // Each authenticated router's middleware also wraps its fallback, so without this an unknown
+    // path (e.g. the public-group reads when PUBLIC_GROUPS_ENABLED is off) answers 401
+    // "Missing X-Signature header" instead of 404.
     Router::new()
         .merge(public_routes)
         .merge(internal_routes)
         .merge(authenticated_routes)
+        .fallback(route_not_found)
         .layer(cors)
+}
+
+async fn route_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({"error": "Not found", "code": "NOT_FOUND"})),
+    )
+        .into_response()
 }

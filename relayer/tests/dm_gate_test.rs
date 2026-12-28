@@ -27,7 +27,7 @@ use messaging_relayer::{
     config::Config,
     handlers::dm_gate,
     handlers::messages::create_message,
-    models::{Message, PaidEscrowRecord},
+    models::{Message, MessageKind, SystemType, PaidEscrowRecord},
     services::block_check::BlockCheckService,
     services::message_gate::MessageGateService,
     services::push::PushService,
@@ -140,7 +140,7 @@ fn dm_membership(group_id: &str) -> Arc<dyn MembershipStore> {
     store as Arc<dyn MembershipStore>
 }
 
-/// Mocks `GET /social-graph/check/{sender}/{recipient}`.
+/// Mocks `GET /social-graph/check/{follower}/{followee}`.
 async fn mock_follow_check(server: &MockServer, follower: &str, followee: &str, following: bool) {
     Mock::given(method("GET"))
         .and(path(format!(
@@ -284,7 +284,7 @@ fn seeded_message(group_id: &str, sender: &str, nonce_tag: u8) -> Message {
 #[tokio::test]
 async fn first_message_to_paid_recipient_without_escrow_returns_402() {
     let social = MockServer::start().await;
-    mock_follow_check(&social, ED25519_ADDRESS, RECIPIENT, false).await;
+    mock_follow_check(&social, RECIPIENT, ED25519_ADDRESS, false).await;
     mock_policy(&social, RECIPIENT, Some((true, Some(100)))).await;
 
     let group_id = "0xgroup_paid_gate";
@@ -308,7 +308,7 @@ async fn first_message_to_paid_recipient_without_escrow_returns_402() {
 #[tokio::test]
 async fn first_message_allowed_after_escrow_indexed() {
     let social = MockServer::start().await;
-    mock_follow_check(&social, ED25519_ADDRESS, RECIPIENT, false).await;
+    mock_follow_check(&social, RECIPIENT, ED25519_ADDRESS, false).await;
     mock_policy(&social, RECIPIENT, Some((true, Some(100)))).await;
 
     let group_id = "0xgroup_paid_escrowed";
@@ -331,9 +331,9 @@ async fn first_message_allowed_after_escrow_indexed() {
 }
 
 #[tokio::test]
-async fn first_message_allowed_when_following_recipient() {
+async fn first_message_allowed_when_recipient_follows_sender() {
     let social = MockServer::start().await;
-    mock_follow_check(&social, ED25519_ADDRESS, RECIPIENT, true).await;
+    mock_follow_check(&social, RECIPIENT, ED25519_ADDRESS, true).await;
     mock_policy(&social, RECIPIENT, Some((true, Some(100)))).await;
 
     let group_id = "0xgroup_follower";
@@ -350,9 +350,65 @@ async fn first_message_allowed_when_following_recipient() {
 }
 
 #[tokio::test]
+async fn first_message_still_gated_when_only_sender_follows() {
+    let social = MockServer::start().await;
+    mock_follow_check(&social, ED25519_ADDRESS, RECIPIENT, true).await;
+    mock_follow_check(&social, RECIPIENT, ED25519_ADDRESS, false).await;
+    mock_policy(&social, RECIPIENT, Some((true, Some(100)))).await;
+
+    let group_id = "0xgroup_one_way_follow";
+    let config = gate_config(&social.uri());
+    let app = create_gate_test_app(&config, dm_membership(group_id));
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(signed_message_request(group_id))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+}
+
+#[tokio::test]
+async fn join_and_commit_rows_do_not_open_the_conversation() {
+    let social = MockServer::start().await;
+    mock_follow_check(&social, RECIPIENT, ED25519_ADDRESS, false).await;
+    mock_policy(&social, RECIPIENT, Some((true, Some(100)))).await;
+
+    let group_id = "0xgroup_joined_only";
+    let config = gate_config(&social.uri());
+    let app = create_gate_test_app(&config, dm_membership(group_id));
+
+    for member in [ED25519_ADDRESS, RECIPIENT] {
+        app.storage
+            .create_message(Message::new_system(
+                group_id.to_string(),
+                member.to_string(),
+                SystemType::MemberJoined,
+                None,
+                format!("digest:{member}:joined"),
+                chrono::Utc::now(),
+            ))
+            .await
+            .unwrap();
+    }
+    let mut commit = seeded_message(group_id, ED25519_ADDRESS, 9);
+    commit.kind = MessageKind::Commit;
+    app.storage.create_message(commit).await.unwrap();
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(signed_message_request(group_id))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+}
+
+#[tokio::test]
 async fn subsequent_outbound_message_is_not_gated() {
     let social = MockServer::start().await;
-    mock_follow_check(&social, ED25519_ADDRESS, RECIPIENT, false).await;
+    mock_follow_check(&social, RECIPIENT, ED25519_ADDRESS, false).await;
     mock_policy(&social, RECIPIENT, Some((true, Some(100)))).await;
 
     let group_id = "0xgroup_second_send";
@@ -377,7 +433,7 @@ async fn subsequent_outbound_message_is_not_gated() {
 #[tokio::test]
 async fn reply_allowed_when_peer_has_messaged() {
     let social = MockServer::start().await;
-    mock_follow_check(&social, ED25519_ADDRESS, RECIPIENT, false).await;
+    mock_follow_check(&social, RECIPIENT, ED25519_ADDRESS, false).await;
     mock_policy(&social, RECIPIENT, Some((true, Some(100)))).await;
 
     let group_id = "0xgroup_peer_sent_first";
@@ -403,7 +459,7 @@ async fn reply_allowed_when_peer_has_messaged() {
 #[tokio::test]
 async fn reply_allowed_when_peer_paid_sender() {
     let social = MockServer::start().await;
-    mock_follow_check(&social, ED25519_ADDRESS, RECIPIENT, false).await;
+    mock_follow_check(&social, RECIPIENT, ED25519_ADDRESS, false).await;
     mock_policy(&social, RECIPIENT, Some((true, Some(100)))).await;
 
     let group_id = "0xgroup_peer_escrowed";
@@ -429,7 +485,7 @@ async fn reply_allowed_when_peer_paid_sender() {
 #[tokio::test]
 async fn recipient_without_policy_is_not_gated() {
     let social = MockServer::start().await;
-    mock_follow_check(&social, ED25519_ADDRESS, RECIPIENT, false).await;
+    mock_follow_check(&social, RECIPIENT, ED25519_ADDRESS, false).await;
     mock_policy(&social, RECIPIENT, None).await;
 
     let group_id = "0xgroup_no_policy";
@@ -448,7 +504,7 @@ async fn recipient_without_policy_is_not_gated() {
 #[tokio::test]
 async fn disabled_policy_is_not_gated() {
     let social = MockServer::start().await;
-    mock_follow_check(&social, ED25519_ADDRESS, RECIPIENT, false).await;
+    mock_follow_check(&social, RECIPIENT, ED25519_ADDRESS, false).await;
     mock_policy(&social, RECIPIENT, Some((false, Some(100)))).await;
 
     let group_id = "0xgroup_disabled_policy";
@@ -525,7 +581,7 @@ async fn social_server_failure_fails_closed() {
 #[tokio::test]
 async fn dm_gate_endpoint_reports_payment_required() {
     let social = MockServer::start().await;
-    mock_follow_check(&social, ED25519_ADDRESS, RECIPIENT, false).await;
+    mock_follow_check(&social, RECIPIENT, ED25519_ADDRESS, false).await;
     mock_policy(&social, RECIPIENT, Some((true, Some(250)))).await;
 
     let config = gate_config(&social.uri());
@@ -551,9 +607,9 @@ async fn dm_gate_endpoint_reports_payment_required() {
 }
 
 #[tokio::test]
-async fn dm_gate_endpoint_allows_follower() {
+async fn dm_gate_endpoint_allows_when_recipient_follows_sender() {
     let social = MockServer::start().await;
-    mock_follow_check(&social, ED25519_ADDRESS, RECIPIENT, true).await;
+    mock_follow_check(&social, RECIPIENT, ED25519_ADDRESS, true).await;
     mock_policy(&social, RECIPIENT, Some((true, Some(250)))).await;
 
     let config = gate_config(&social.uri());
@@ -576,7 +632,7 @@ async fn dm_gate_endpoint_allows_follower() {
 #[tokio::test]
 async fn dm_gate_endpoint_reports_paid_for_group_with_escrow() {
     let social = MockServer::start().await;
-    mock_follow_check(&social, ED25519_ADDRESS, RECIPIENT, false).await;
+    mock_follow_check(&social, RECIPIENT, ED25519_ADDRESS, false).await;
     mock_policy(&social, RECIPIENT, Some((true, Some(250)))).await;
 
     let group_id = "0xgroup_gate_paid";
@@ -605,7 +661,7 @@ async fn dm_gate_endpoint_reports_paid_for_group_with_escrow() {
 #[tokio::test]
 async fn dm_gate_endpoint_reports_peer_paid_for_reply() {
     let social = MockServer::start().await;
-    mock_follow_check(&social, ED25519_ADDRESS, RECIPIENT, false).await;
+    mock_follow_check(&social, RECIPIENT, ED25519_ADDRESS, false).await;
     mock_policy(&social, RECIPIENT, Some((true, Some(250)))).await;
 
     let group_id = "0xgroup_gate_peer_paid";

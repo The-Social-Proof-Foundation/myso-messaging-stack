@@ -64,6 +64,19 @@ export function PublicGroupPage() {
   if (groupQuery.isLoading) {
     return <main className="flex flex-1 items-center justify-center text-sm text-secondary-500">Loading…</main>;
   }
+  const notFound = !groupQuery.error || (groupQuery.error instanceof PublicGroupsError && groupQuery.error.status === 404);
+  if (!group && !notFound) {
+    return (
+      <main className="flex flex-1 flex-col items-center justify-center gap-3 text-sm text-secondary-500">
+        <p className="text-danger-500">
+          Couldn’t load this group. {groupQuery.error instanceof Error ? groupQuery.error.message : ''}
+        </p>
+        <Button variant="secondary" size="sm" onClick={() => void groupQuery.refetch()}>
+          Try again
+        </Button>
+      </main>
+    );
+  }
   if (!group) {
     return (
       <main className="flex flex-1 flex-col items-center justify-center gap-3 text-sm text-secondary-500">
