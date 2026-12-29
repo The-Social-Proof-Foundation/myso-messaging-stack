@@ -1,5 +1,20 @@
 # @socialproof/myso-messaging-stack
 
+## 0.6.0
+
+### Minor Changes
+
+- One DM per pair. A group with exactly one peer gets `dmUuid(a, b)` (`"dm:"` + blake2b256 of the
+  sorted addresses) as its uuid; `isDmUuid`, `derive.dmUuid` and `derive.dmGroupId` are exported.
+  New `openOrCreateDm` opens the existing DM (rejoining it if you left) or creates it, and falls
+  back to the existing one when both people create it at once. DMs no longer get peer permission
+  grants: the contract gives both people the same rights. Requires the `messaging` framework
+  upgrade (`dm_uuid`, `rejoin_dm`, `ensure_agent_oversight`).
+- `rejoinDm` and `ensureAgentOversight` calls, transactions and client methods.
+- Per-person archive: `putConversationPrefs({ archived })` and `listArchivedGroups()`.
+- Agent clients set up their owner's read access and retry when the relayer answers
+  `AGENT_OVERSIGHT_REQUIRED`, for reads as well as sends.
+
 ## 0.5.1
 
 ### Patch Changes
