@@ -11,7 +11,7 @@ import { isMlsEnabled } from '../lib/mls/mls-runtime';
 import { HISTORY_SHARE_DAYS } from './admin/HistorySharingSection';
 import { X } from 'lucide-react';
 import { MYSO_CLOCK_OBJECT_ID } from '@socialproof/myso/utils';
-import { createPaidMessagingClient } from '@socialproof/myso-messaging-stack';
+import { createPaidMessagingClient, dmUuid } from '@socialproof/myso-messaging-stack';
 import {
   useGraphQLClient,
   useRequiredMessagingClient,
@@ -59,6 +59,8 @@ interface CreateGroupModalProps {
   open: boolean;
   onClose: () => void;
   onGroupCreated: (uuid: string) => void;
+  /** Pre-selected recipients, e.g. a DM's two people when someone picks "Add people". */
+  initialRecipients?: readonly string[];
 }
 
 /** New 1:1 DM waiting on the user to confirm the paid-messaging escrow. */
@@ -88,12 +90,24 @@ export function CreateGroupModal({
   open,
   onClose,
   onGroupCreated,
+  initialRecipients,
 }: Readonly<CreateGroupModalProps>) {
   const { client, signer, createFreshMessagingClient } = useRequiredMessagingClient();
   const graphqlClient = useGraphQLClient();
   const selfWallet = signer.toMySoAddress().toLowerCase();
 
-  const [selected, setSelected] = useState<RecipientPeer[]>([]);
+  const [selected, setSelected] = useState<RecipientPeer[]>(() =>
+    (initialRecipients ?? [])
+      .map((wallet) => wallet.toLowerCase())
+      .filter((wallet, i, all) => wallet !== selfWallet && all.indexOf(wallet) === i)
+      .map((wallet) => ({
+        wallet,
+        username: null,
+        displayName: null,
+        photoURL: null,
+        isCardless: true,
+      })),
+  );
   const [query, setQuery] = useState('');
   const [following, setFollowing] = useState<RecipientPeer[]>([]);
   const [searchResults, setSearchResults] = useState<RecipientPeer[]>([]);
@@ -310,6 +324,20 @@ export function CreateGroupModal({
     return buildAutoGroupName(labels);
   }
 
+  /**
+   * Opens the DM with `peer` if it already exists (rejoining it if the signer left).
+   * Returns its uuid, or null when it hasn't been created yet.
+   */
+  async function openExistingDm(peer: string): Promise<string | null> {
+    const uuid = dmUuid(signer.toMySoAddress(), peer);
+    const groupId = client.messaging.derive.groupId({ uuid });
+    const { objects } = await client.core.getObjects({ objectIds: [groupId] });
+    if (objects.length === 0 || objects[0] instanceof Error) return null;
+    const result = await client.messaging.openOrCreateDm({ signer, peer, name: 'DM' });
+    addStoredGroup({ uuid: result.uuid, name: 'DM', groupId: result.groupId, createdAt: Date.now() });
+    return result.uuid;
+  }
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
@@ -328,8 +356,19 @@ export function CreateGroupModal({
 
     try {
       const sender = signer.toMySoAddress();
+      const isDm = dedupeAddresses(initialMembers).length === 1;
+      // A chat with one other person is that pair's single DM (the contract checks the uuid).
+      const uuid = isDm ? dmUuid(sender, initialMembers[0]!) : crypto.randomUUID();
+      if (isDm) {
+        const opened = await openExistingDm(initialMembers[0]!);
+        if (opened) {
+          resetPicker();
+          onGroupCreated(opened);
+          onClose();
+          return;
+        }
+      }
       const groupName = await resolveGroupName(dedupeAddresses(initialMembers));
-      const uuid = crypto.randomUUID();
 
       const client = await createFreshMessagingClient({
         bypassGenesisCache: true,
@@ -403,7 +442,17 @@ export function CreateGroupModal({
         { resolvedMemoryAccountId },
       );
 
-      await signAndExecuteTransactionAndWait(client, signer, tx);
+      try {
+        await signAndExecuteTransactionAndWait(client, signer, tx);
+      } catch (createErr) {
+        // Both people opened the DM at once and the other transaction won: open theirs.
+        const opened = isDm ? await openExistingDm(initialMembers[0]!) : null;
+        if (!opened) throw createErr;
+        resetPicker();
+        onGroupCreated(opened);
+        onClose();
+        return;
+      }
 
       const groupId = client.messaging.derive.groupId({ uuid });
 
@@ -416,7 +465,8 @@ export function CreateGroupModal({
         memberAddress: sender,
       });
 
-      await grantDefaultPeerPermissions({
+      // DMs get both people's rights from the contract; only groups grant peers afterwards.
+      if (!isDm) await grantDefaultPeerPermissions({
         client,
         signer,
         groupId,
@@ -424,15 +474,17 @@ export function CreateGroupModal({
           (addr) => addr.toLowerCase() !== sender.toLowerCase(),
         ),
       });
-      try {
-        await grantMemberMessagingPermissions({
-          client,
-          signer,
-          groupId,
-          member: sender,
-        });
-      } catch (err) {
-        console.warn('[chat-app] creator send permission grant failed (group still created):', err);
+      if (!isDm) {
+        try {
+          await grantMemberMessagingPermissions({
+            client,
+            signer,
+            groupId,
+            member: sender,
+          });
+        } catch (err) {
+          console.warn('[chat-app] creator send permission grant failed (group still created):', err);
+        }
       }
 
       if (e2ee === 'mls1' && client.messaging.mlsSession) startMlsSetup(client, uuid);
@@ -485,7 +537,7 @@ export function CreateGroupModal({
       const expectedObjects = expectedPaidDmObjectIds(freshGenesis);
       assertMemoryRegistryConfigured('open-paid-dm', freshGenesis);
 
-      const uuid = crypto.randomUUID();
+      const uuid = dmUuid(signer.toMySoAddress(), pendingPaidDm.recipient);
       logClientDeriveIds('open-paid-dm (fresh client)', client.messaging.derive, uuid);
       logFullGenesisClientMismatch('open-paid-dm', freshGenesis, client);
       await verifyCreateGroupObjectsOnRpc('open-paid-dm', expectedObjects, client);
@@ -532,23 +584,6 @@ export function CreateGroupModal({
         uuid,
         memberAddress: sender,
       });
-
-      await grantDefaultPeerPermissions({
-        client,
-        signer,
-        groupId,
-        peers: [pendingPaidDm.recipient],
-      });
-      try {
-        await grantMemberMessagingPermissions({
-          client,
-          signer,
-          groupId,
-          member: sender,
-        });
-      } catch (err) {
-        console.warn('[chat-app] creator send permission grant failed (group still created):', err);
-      }
 
       if (isMlsEnabled() && client.messaging.mlsSession) startMlsSetup(client, uuid);
 

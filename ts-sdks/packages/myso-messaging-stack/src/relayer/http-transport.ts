@@ -43,6 +43,7 @@ import type {
 	PostPresenceParams,
 	PostPushTokenParams,
 	PutConversationPrefsParams,
+	ListArchivedGroupsParams,
 	PutUserReadStateParams,
 	ReceiptMode,
 	PutUserReadStateResult,
@@ -548,6 +549,7 @@ export class HTTPRelayerTransport implements RelayerTransport {
 			notification_mode: string;
 			receipt_mode: string;
 			hide_online_presence?: boolean;
+			archived?: boolean;
 			version: number;
 		}>(
 			params.signer,
@@ -559,6 +561,7 @@ export class HTTPRelayerTransport implements RelayerTransport {
 			notificationMode: wire.notification_mode as NotificationMode,
 			receiptMode: wire.receipt_mode as ReceiptMode,
 			hideOnlinePresence: wire.hide_online_presence === true,
+			archived: wire.archived === true,
 			version: wire.version,
 		};
 	}
@@ -576,11 +579,15 @@ export class HTTPRelayerTransport implements RelayerTransport {
 		if (params.hideOnlinePresence !== undefined) {
 			payload.hide_online_presence = params.hideOnlinePresence;
 		}
+		if (params.archived !== undefined) {
+			payload.archived = params.archived;
+		}
 		const { body, headers } = await createBodyAuth(params.signer, payload);
 		const wire = await this.#request<{
 			notification_mode: string;
 			receipt_mode: string;
 			hide_online_presence?: boolean;
+			archived?: boolean;
 			version: number;
 		}>(this.#relayerPath(`/groups/${params.groupId}/prefs`), {
 			method: 'PUT',
@@ -591,8 +598,18 @@ export class HTTPRelayerTransport implements RelayerTransport {
 			notificationMode: wire.notification_mode as NotificationMode,
 			receiptMode: wire.receipt_mode as ReceiptMode,
 			hideOnlinePresence: wire.hide_online_presence === true,
+			archived: wire.archived === true,
 			version: wire.version,
 		};
+	}
+
+	async listArchivedGroups(params: ListArchivedGroupsParams): Promise<string[]> {
+		const headers = await createWalletHeaderAuth(params.signer);
+		const wire = await this.#request<{ group_ids: string[] }>(
+			this.#v1Path('/users/archived-groups'),
+			{ method: 'GET', headers },
+		);
+		return wire.group_ids;
 	}
 
 	async getUserReadState(params: GetUserReadStateParams) {

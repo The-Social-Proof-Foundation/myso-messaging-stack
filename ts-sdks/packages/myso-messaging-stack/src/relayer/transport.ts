@@ -27,6 +27,7 @@ import type {
 	PostPresenceParams,
 	PostPushTokenParams,
 	PutConversationPrefsParams,
+	ListArchivedGroupsParams,
 	PutUserReadStateParams,
 	PutUserReadStateResult,
 	RelayerMessage,
@@ -89,6 +90,8 @@ export interface RelayerTransport {
 	postGroupReceipts(params: PostGroupReceiptsParams): Promise<void>;
 	getConversationPrefs(params: GetConversationPrefsParams): Promise<ConversationPrefs>;
 	putConversationPrefs(params: PutConversationPrefsParams): Promise<ConversationPrefs>;
+	/** Groups the signer archived for itself. */
+	listArchivedGroups(params: ListArchivedGroupsParams): Promise<string[]>;
 	getUserReadState(params: GetUserReadStateParams): Promise<UserReadStateWire>;
 	/**
 	 * Stores the encrypted read-state blob. Pass `expectedVersion` for

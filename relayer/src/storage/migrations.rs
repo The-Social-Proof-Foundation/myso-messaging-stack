@@ -112,6 +112,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (47, include_str!("../../migrations/047_public_system_messages.sql")),
     (48, include_str!("../../migrations/048_mls_device_info.sql")),
     (49, include_str!("../../migrations/049_escrow_system_messages.sql")),
+    (50, include_str!("../../migrations/050_conversation_archived.sql")),
 ];
 
 /// Strip line comments, then split into individual SQL statements.

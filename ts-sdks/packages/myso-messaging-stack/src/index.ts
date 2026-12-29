@@ -12,7 +12,7 @@ export {
 export { MySoMessagingStackCall } from './call.js';
 export { MySoMessagingStackTransactions } from './transactions.js';
 export { MySoMessagingStackView, type MessagingConfigView } from './view.js';
-export { MySoMessagingStackDerive } from './derive.js';
+export { MySoMessagingStackDerive, DM_UUID_PREFIX, dmUuid, isDmUuid } from './derive.js';
 export { MySoMessagingStackBCS } from './bcs.js';
 export { MySoMessagingStackClientError, EncryptionAccessDeniedError } from './error.js';
 export {

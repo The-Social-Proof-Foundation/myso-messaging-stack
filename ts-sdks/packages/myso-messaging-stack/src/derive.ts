@@ -2,8 +2,9 @@
 // Copyright (c) The Social Proof Foundation, LLC.
 // SPDX-License-Identifier: Apache-2.0
 
+import { blake2b } from '@noble/hashes/blake2.js';
 import { bcs } from '@socialproof/myso/bcs';
-import { deriveObjectID } from '@socialproof/myso/utils';
+import { deriveObjectID, fromHex, normalizeMySoAddress, toHex } from '@socialproof/myso/utils';
 
 import {
 	GROUP_HANDLE_REGISTRY_DERIVATION_KEY,
@@ -14,6 +15,27 @@ import {
 	PAID_MESSAGING_REGISTRY_DERIVATION_KEY,
 } from './constants.js';
 import type { GroupRef, MySoMessagingStackPackageConfig } from './types.js';
+
+/** Prefix of every 1:1 DM uuid; the contract rejects it for any other group. */
+export const DM_UUID_PREFIX = 'dm:';
+
+/**
+ * The uuid of the one DM between two addresses, matching `messaging::dm_uuid` in Move:
+ * `"dm:"` + hex(blake2b256(lower address bytes ‖ higher address bytes)). Order doesn't matter.
+ */
+export function dmUuid(a: string, b: string): string {
+	const [lo, hi] = [normalizeMySoAddress(a), normalizeMySoAddress(b)].sort((x, y) =>
+		BigInt(x) < BigInt(y) ? -1 : BigInt(x) > BigInt(y) ? 1 : 0,
+	);
+	const bytes = new Uint8Array(64);
+	bytes.set(fromHex(lo!), 0);
+	bytes.set(fromHex(hi!), 32);
+	return DM_UUID_PREFIX + toHex(blake2b(bytes, { dkLen: 32 }));
+}
+
+export function isDmUuid(uuid: string): boolean {
+	return uuid.startsWith(DM_UUID_PREFIX);
+}
 
 export interface MySoMessagingStackDeriveOptions {
 	packageConfig: MySoMessagingStackPackageConfig;
@@ -51,6 +73,16 @@ export class MySoMessagingStackDerive {
 		const typeTag = `${this.#packageConfig.originalPackageId}::encryption_history::PermissionedGroupTag`;
 		const key = bcs.string().serialize(options.uuid).toBytes();
 		return deriveObjectID(this.#packageConfig.namespaceId, typeTag, key);
+	}
+
+	/** The uuid of the one DM between `a` and `b` (see {@link dmUuid}). */
+	dmUuid(options: { a: string; b: string }): string {
+		return dmUuid(options.a, options.b);
+	}
+
+	/** The `PermissionedGroup<Messaging>` object ID of the one DM between `a` and `b`. */
+	dmGroupId(options: { a: string; b: string }): string {
+		return this.groupId({ uuid: dmUuid(options.a, options.b) });
 	}
 
 	/**

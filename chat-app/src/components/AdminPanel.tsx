@@ -36,7 +36,7 @@ import {
   CHAT_INFO_WIDTH_PX,
   CHAT_SIDEBAR_MOTION,
 } from '../lib/chat-layout';
-import type { ReceiptMode } from '@socialproof/myso-messaging-stack';
+import { isDmUuid, type ReceiptMode } from '@socialproof/myso-messaging-stack';
 
 interface MemberWithPermissions {
   address: string;
@@ -74,6 +74,8 @@ interface AdminPanelProps {
   onPermissionsChanged?: () => void;
   onGroupRenamed?: (newName: string) => void;
   onGroupArchived?: () => void;
+  /** "Add people" in a DM: start a new group with the DM's two people preselected. */
+  onAddPeopleToDm?: (members: string[]) => void;
   /** Presence per member (snapshot + live events) for the online dots. */
   onlineMembers?: Map<string, boolean>;
   /** Leave the group (shown for all members in Group Actions). */
@@ -105,6 +107,7 @@ export function AdminPanel({
   onPermissionsChanged,
   onGroupRenamed,
   onGroupArchived,
+  onAddPeopleToDm,
   onlineMembers,
   onLeaveGroup,
   leaving = false,
@@ -528,14 +531,21 @@ export function AdminPanel({
   // ------------------------------------------------------------------
   async function handleArchive() {
     try {
-      const tx = client.messaging.tx.archiveGroup({ groupId });
-      await signAndExecuteTransactionAndWait(client, signer, tx);
+      if (isDm) {
+        // Personal archive (relayer); the DM itself stays for the other person.
+        await client.messaging.putConversationPrefs({ signer, groupRef: { uuid: groupUuid }, archived: true });
+      } else {
+        const tx = client.messaging.tx.archiveGroup({ groupId });
+        await signAndExecuteTransactionAndWait(client, signer, tx);
+      }
       onGroupArchived?.();
     } catch (err) {
       console.error('Failed to archive group:', err);
       setActionError(err instanceof Error ? err.message : 'Failed to archive.');
     }
   }
+
+  const isDm = isDmUuid(groupUuid);
 
   // Permission multi-select for the Add Member form.
   function handlePermsChange(permValues: string[]) {
@@ -660,7 +670,11 @@ export function AdminPanel({
           onRemoveAndRotate={handleRemoveAndRotate}
           onTogglePermission={handleTogglePermission}
           onAddMember={
-            permissions.isAdmin ? () => setAddMemberOpen(true) : undefined
+            isDm
+              ? onAddPeopleToDm && (() => onAddPeopleToDm(members.map((m) => m.address)))
+              : permissions.isAdmin
+                ? () => setAddMemberOpen(true)
+                : undefined
           }
           onlineMembers={onlineMembers}
           photoFor={photoFor}
@@ -708,7 +722,8 @@ export function AdminPanel({
         {(permissions.isAdmin || onLeaveGroup) && (
           <GroupActionsSection
             canRotateKey={permissions.isAdmin && permissions.canRotateKey}
-            canArchive={permissions.isAdmin}
+            canArchive={isDm || permissions.isAdmin}
+            isDm={isDm}
             actionError={actionError}
             onRotateKey={handleRotateKey}
             onArchive={handleArchive}

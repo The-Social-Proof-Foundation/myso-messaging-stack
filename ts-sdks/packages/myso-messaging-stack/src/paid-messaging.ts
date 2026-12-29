@@ -5,6 +5,7 @@ import type { Signer } from '@socialproof/myso/cryptography';
 import { Transaction } from '@socialproof/myso/transactions';
 
 import type { MySoMessagingStackClient } from './client.js';
+import { dmUuid } from './derive.js';
 import { MySoMessagingStackClientError } from './error.js';
 import {
 	createMessagingGatingClient,
@@ -266,7 +267,7 @@ export class PaidMessagingClient {
 	 * against live RPC.
 	 */
 	buildOpenPaidDm(options: BuildOpenPaidDmOptions): BuildOpenPaidDmResult {
-		const uuid = options.uuid ?? crypto.randomUUID();
+		const uuid = options.uuid ?? dmUuid(options.sender, options.recipient);
 		const name = options.name ?? 'Paid DM';
 
 		const transaction = new Transaction();
@@ -397,7 +398,7 @@ export class PaidMessagingClient {
 			});
 		}
 
-		const uuid = options.uuid ?? crypto.randomUUID();
+		const uuid = options.uuid ?? dmUuid(options.signer.toMySoAddress(), options.recipient);
 		const name = options.name ?? 'Agent paid DM';
 
 		// Same-PTB composition as buildOpenPaidDm: create (values) -> paid

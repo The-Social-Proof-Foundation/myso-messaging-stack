@@ -7,6 +7,7 @@ import type { Transaction } from '@socialproof/myso/transactions';
 import { fromRelayerConversation, type AgentConversation } from './agent-discovery.js';
 import { messagingPermissionTypes } from './constants.js';
 import { MySoMessagingStackClientError } from './error.js';
+import { RelayerTransportError } from './relayer/types.js';
 import type { MySoMessagingStackClient } from './client.js';
 import type {
 	DecryptedMessage,
@@ -182,6 +183,31 @@ export function createAgentMessagingClient<TApproveContext = void>(
 	const crossPrincipalPeerMemoryAccountId =
 		agent.crossPrincipalPeerMemoryAccountId ?? agent.memoryAccountId;
 
+	/** Runs `request`; if the relayer wants the owner to oversee this chat first, sets that up
+	 * (someone else added the agent) and runs it once more. */
+	async function withOversight<T>(groupRef: GroupRef, request: () => Promise<T>): Promise<T> {
+		try {
+			return await request();
+		} catch (error) {
+			if (!isAgentOversightRequired(error)) throw error;
+			const { groupId } = messaging.derive.resolveGroupRef(groupRef);
+			await messaging.ensureAgentOversight({
+				signer: agent.agentSigner,
+				groupId,
+				platformId: agent.platformId,
+				memoryAccountId: agent.memoryAccountId,
+			});
+			// The relayer gate checks indexed membership, so wait for the owner's read access.
+			await waitForMembership({
+				messaging,
+				groupId,
+				memberAddress: agent.principalOwner,
+				permission: 'MessagingReader',
+			});
+			return request();
+		}
+	}
+
 	return {
 		async createAndShareGroup(callOptions) {
 			const uuid = callOptions.uuid ?? crypto.randomUUID();
@@ -229,7 +255,7 @@ export function createAgentMessagingClient<TApproveContext = void>(
 			});
 		},
 
-		sendMessage(opts) {
+		async sendMessage(opts) {
 			const sendOptions = {
 				...opts,
 				signer: agent.agentSigner,
@@ -240,28 +266,34 @@ export function createAgentMessagingClient<TApproveContext = void>(
 					identityClass: agent.identityClass,
 				},
 			} as SendMessageOptions<TApproveContext>;
-			return messaging.sendMessage(sendOptions);
+			return withOversight(opts.groupRef, () => messaging.sendMessage(sendOptions));
 		},
 
 		getRoomMessages(opts) {
-			return messaging.getRoomMessages({
-				...opts,
-				signer: agent.agentSigner,
-			} as GetRoomMessagesOptions<TApproveContext>);
+			return withOversight(opts.groupRef, () =>
+				messaging.getRoomMessages({
+					...opts,
+					signer: agent.agentSigner,
+				} as GetRoomMessagesOptions<TApproveContext>),
+			);
 		},
 
 		getMessages(opts) {
-			return messaging.getMessages({
-				...opts,
-				signer: agent.agentSigner,
-			} as GetMessagesOptions<TApproveContext>);
+			return withOversight(opts.groupRef, () =>
+				messaging.getMessages({
+					...opts,
+					signer: agent.agentSigner,
+				} as GetMessagesOptions<TApproveContext>),
+			);
 		},
 
 		getMessage(opts) {
-			return messaging.getMessage({
-				...opts,
-				signer: agent.agentSigner,
-			} as GetMessageOptions<TApproveContext>);
+			return withOversight(opts.groupRef, () =>
+				messaging.getMessage({
+					...opts,
+					signer: agent.agentSigner,
+				} as GetMessageOptions<TApproveContext>),
+			);
 		},
 
 		async sendPaidMessage(opts) {
@@ -351,3 +383,10 @@ export function createPrincipalOversightPolicy(
 }
 
 export type { PrincipalOversightPolicyOptions, MyDataPolicy };
+
+function isAgentOversightRequired(error: unknown): boolean {
+	for (let e: unknown = error; e; e = (e as { cause?: unknown }).cause) {
+		if (e instanceof RelayerTransportError && e.code === 'AGENT_OVERSIGHT_REQUIRED') return true;
+	}
+	return false;
+}

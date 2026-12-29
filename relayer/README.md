@@ -14,6 +14,9 @@ The relayer operates as a stateless relay — it does not decrypt messages or ma
 
 The relayer is an indexer — it only reflects what is on-chain. It never makes on-chain transactions itself.
 
+> [!NOTE]
+> MySocial currently runs one shared relayer for every app; relayers don't sync messages with each other yet. If you want to run your own relayer for your platform, reach out to the team on [Telegram](https://t.me/myso_community).
+
 ## Features
 
 - **HTTP CRUD API** for encrypted messages (POST, GET, PUT, DELETE)

@@ -39,6 +39,7 @@ pub struct PutPrefsBody {
     pub notification_mode: Option<String>,
     pub receipt_mode: Option<String>,
     pub hide_online_presence: Option<bool>,
+    pub archived: Option<bool>,
 }
 
 /// `mentions` only exists for public groups: the relayer can't read mentions in encrypted ones.
@@ -312,6 +313,24 @@ pub async fn get_prefs(
     Ok(Json(prefs))
 }
 
+/// GET /v1/users/archived-groups — groups the caller archived for itself.
+pub async fn list_archived_groups(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Result<Json<ArchivedGroupsResponse>, ApiError> {
+    let group_ids = state
+        .storage
+        .list_archived_groups(auth.sender_address.as_str())
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(ArchivedGroupsResponse { group_ids }))
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct ArchivedGroupsResponse {
+    pub group_ids: Vec<String>,
+}
+
 pub async fn put_prefs(
     State(state): State<AppState>,
     Path(group_id): Path<String>,
@@ -322,9 +341,10 @@ pub async fn put_prefs(
     if body.notification_mode.is_none()
         && body.receipt_mode.is_none()
         && body.hide_online_presence.is_none()
+        && body.archived.is_none()
     {
         return Err(ApiError::BadRequest(
-            "at least one of notification_mode, receipt_mode, or hide_online_presence is required"
+            "at least one of notification_mode, receipt_mode, hide_online_presence, or archived is required"
                 .to_string(),
         ));
     }
@@ -349,6 +369,7 @@ pub async fn put_prefs(
                 notification_mode: body.notification_mode,
                 receipt_mode: body.receipt_mode,
                 hide_online_presence: body.hide_online_presence,
+                archived: body.archived,
             },
         )
         .await

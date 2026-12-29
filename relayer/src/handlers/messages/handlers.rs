@@ -8,7 +8,7 @@ use axum::{
 use uuid::Uuid;
 
 use crate::auth::signature::verify_signature;
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, MessagingPermission};
 use crate::models::payment_metadata::{
     parse_payment_request_create, parse_token_transfer_create, payment_request_metadata,
     token_transfer_metadata, PaymentRequestCreate, TokenTransferCreate,
@@ -257,18 +257,26 @@ pub async fn create_message(
         }
     }
 
-    // Resolve the 1:1 DM peer once (exactly one other member in the group's
-    // on-chain-synced membership) — shared by the block check and paid-DM gate.
+    // An agent may only speak where its owner can read (`messaging::ensure_agent_oversight`).
+    // Commits are exempt so the agent can still finish joining the MLS group.
+    if kind != MessageKind::Commit {
+        let known_owner = crate::services::agent_owner::known_owner(&req.sender_address).await;
+        agent_oversight_gate(
+            state.membership_store.as_ref(),
+            &req.group_id,
+            &attribution,
+            known_owner.as_deref(),
+        )?;
+    }
+
+    // Resolve the 1:1 DM peer once (the member whose pair uuid derives this group id) —
+    // shared by the block check and paid-DM gate.
     let dm_peer: Option<String> = if state.block_check.is_enabled()
         || state.message_gate.is_enabled()
         || kind.is_dm_payment_kind()
     {
         let members = state.membership_store.list_member_addresses(&req.group_id);
-        let mut peers = members.into_iter().filter(|m| m != &req.sender_address);
-        match (peers.next(), peers.next()) {
-            (Some(peer), None) => Some(peer),
-            _ => None,
-        }
+        crate::services::dm_pair::resolve_dm_peer(&req.group_id, &req.sender_address, &members)
     } else {
         None
     };
@@ -539,6 +547,14 @@ pub async fn create_message(
         ));
     }
 
+    if let Err(err) = state
+        .storage
+        .unarchive_for_new_message(&group_id, &sender_address)
+        .await
+    {
+        tracing::warn!("unarchive on new message failed: {err}");
+    }
+
     // Notify push worker for offline group members (metadata-only APNs).
     let push = state.push_service.clone();
     let storage = state.storage.clone();
@@ -585,6 +601,22 @@ pub async fn create_message(
         StatusCode::CREATED,
         Json(CreateMessageResponse::of(&created)),
     ))
+}
+
+/// 403 `AGENT_OVERSIGHT_REQUIRED` when an agent's owner can't read the group. The indexed
+/// owner (`known_owner`) wins, so an agent can't skip the gate by not declaring itself.
+fn agent_oversight_gate(
+    membership: &dyn crate::auth::MembershipStore,
+    group_id: &str,
+    attribution: &crate::models::MessageAttribution,
+    known_owner: Option<&str>,
+) -> Result<(), ApiError> {
+    let owner = match known_owner {
+        Some(owner) => Some(owner),
+        None if attribution.is_agent_message() => attribution.principal_owner.as_deref(),
+        None => return Ok(()),
+    };
+    crate::services::agent_owner::require_oversight(membership, group_id, owner)
 }
 
 /// GET /messages - Get single message or paginated list
@@ -1083,11 +1115,10 @@ mod shared_post_canonical_tests {
     }
 }
 
-/// `dm` when exactly one peer in membership; otherwise `group`.
+/// `dm` when `group_id` is the sender's DM with another member; otherwise `group`.
 fn resolve_destination_type(state: &AppState, group_id: &str, sender: &str) -> &'static str {
     let members = state.membership_store.list_member_addresses(group_id);
-    let peers: Vec<_> = members.into_iter().filter(|m| m != sender).collect();
-    if peers.len() == 1 {
+    if crate::services::dm_pair::resolve_dm_peer(group_id, sender, &members).is_some() {
         "dm"
     } else {
         "group"
@@ -1132,4 +1163,53 @@ fn validate_message_attribution(
         identity_class: Some(class),
         attribution_version: 1,
     })
+}
+
+#[cfg(test)]
+mod agent_oversight_gate_tests {
+    use super::*;
+    use crate::auth::{InMemoryMembershipStore, MembershipStore};
+
+    fn agent_attribution() -> MessageAttribution {
+        MessageAttribution {
+            principal_owner: Some("0xowner".into()),
+            sub_agent_id: Some("0xsub".into()),
+            identity_class: Some(1),
+            attribution_version: 1,
+        }
+    }
+
+    #[test]
+    fn human_messages_pass() {
+        let store = InMemoryMembershipStore::new();
+        assert!(agent_oversight_gate(&store, "g", &MessageAttribution::human_message(), None).is_ok());
+    }
+
+    #[test]
+    fn agent_message_needs_owner_read_access() {
+        let store = InMemoryMembershipStore::new();
+        store.add_member("g", "0xagent", vec![MessagingPermission::MessagingSender]);
+        let err = agent_oversight_gate(&store, "g", &agent_attribution(), None).unwrap_err();
+        assert!(matches!(
+            err,
+            ApiError::ForbiddenWithCode { code: "AGENT_OVERSIGHT_REQUIRED", .. }
+        ));
+
+        store.add_member("g", "0xowner", vec![MessagingPermission::MessagingReader]);
+        assert!(agent_oversight_gate(&store, "g", &agent_attribution(), None).is_ok());
+    }
+
+    /// An agent the index knows is gated even when its message claims to be human.
+    #[test]
+    fn indexed_agent_cannot_pose_as_human() {
+        let store = InMemoryMembershipStore::new();
+        let human = MessageAttribution::human_message();
+        let err = agent_oversight_gate(&store, "g", &human, Some("0xowner")).unwrap_err();
+        assert!(matches!(
+            err,
+            ApiError::ForbiddenWithCode { code: "AGENT_OVERSIGHT_REQUIRED", .. }
+        ));
+        store.add_member("g", "0xowner", vec![MessagingPermission::MessagingReader]);
+        assert!(agent_oversight_gate(&store, "g", &human, Some("0xowner")).is_ok());
+    }
 }

@@ -30,6 +30,8 @@ interface GroupActionsSectionProps {
   peerAddress?: string | null;
   onReport: (input: { reason: ReportReason; note?: string }) => Promise<void>;
   onBlock: () => Promise<void>;
+  /** A 1:1 DM: archive only hides it for you, and there is no "Leave" (it stays two people). */
+  isDm?: boolean;
 }
 
 export function GroupActionsSection({
@@ -43,6 +45,7 @@ export function GroupActionsSection({
   leaveError = null,
   peerAddress,
   onReport,
+  isDm = false,
   onBlock,
 }: Readonly<GroupActionsSectionProps>) {
   const [archiving, setArchiving] = useState(false);
@@ -123,7 +126,7 @@ export function GroupActionsSection({
 
       {canArchive && (
         <HoldSignOutButton
-          text={archiving ? 'Archiving...' : 'Archive Group'}
+          text={archiving ? 'Archiving...' : isDm ? 'Archive Chat' : 'Archive Group'}
           icon={null}
           disabled={archiving}
           accentOnHold={false}
@@ -222,7 +225,7 @@ export function GroupActionsSection({
         />
       )}
 
-      {safety?.leave && (
+      {safety?.leave && !isDm && (
         <HoldSignOutButton
           text={leaving ? 'Leaving...' : 'Leave Group'}
           icon={null}

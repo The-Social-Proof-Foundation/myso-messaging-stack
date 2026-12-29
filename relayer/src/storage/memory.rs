@@ -732,6 +732,7 @@ impl StorageAdapter for InMemoryStorage {
             hide_online_presence: patch
                 .hide_online_presence
                 .unwrap_or(current.hide_online_presence),
+            archived: patch.archived.unwrap_or(current.archived),
             version: if had_row {
                 current.version.saturating_add(1)
             } else {
@@ -740,6 +741,44 @@ impl StorageAdapter for InMemoryStorage {
         };
         map.insert(key, next.clone());
         Ok(next)
+    }
+
+    async fn list_archived_groups(&self, wallet: &str) -> StorageResult<Vec<String>> {
+        let map = self
+            .conversation_preferences
+            .read()
+            .map_err(|e| StorageError::OperationFailed(format!("Lock poisoned: {}", e)))?;
+        let mut groups: Vec<String> = map
+            .iter()
+            .filter(|((_, w), prefs)| w == wallet && prefs.archived)
+            .map(|((group, _), _)| group.clone())
+            .collect();
+        groups.sort();
+        Ok(groups)
+    }
+
+    async fn unarchive_for_new_message(
+        &self,
+        group_id: &str,
+        sender: &str,
+    ) -> StorageResult<Vec<String>> {
+        let mut map = self
+            .conversation_preferences
+            .write()
+            .map_err(|e| StorageError::OperationFailed(format!("Lock poisoned: {}", e)))?;
+        let mut wallets = Vec::new();
+        for ((group, wallet), prefs) in map.iter_mut() {
+            if group == group_id
+                && !wallet.eq_ignore_ascii_case(sender)
+                && prefs.archived
+                && prefs.notification_mode != "none"
+            {
+                prefs.archived = false;
+                prefs.version = prefs.version.saturating_add(1);
+                wallets.push(wallet.clone());
+            }
+        }
+        Ok(wallets)
     }
 
     async fn list_wallets_with_notification_mode(
@@ -1724,6 +1763,39 @@ mod tests {
         assert_eq!(fetched.attachments, attachments);
     }
 
+    fn archive_patch(notification_mode: Option<&str>) -> ConversationPreferencesPatch {
+        ConversationPreferencesPatch {
+            notification_mode: notification_mode.map(str::to_string),
+            receipt_mode: None,
+            hide_online_presence: None,
+            archived: Some(true),
+        }
+    }
+
+    #[tokio::test]
+    async fn new_message_unarchives_except_for_the_sender_and_muted_members() {
+        let storage = InMemoryStorage::new();
+        for (wallet, mode) in [("0xalice", None), ("0xbob", None), ("0xcarol", Some("none"))] {
+            storage
+                .upsert_conversation_preferences("g1", wallet, archive_patch(mode))
+                .await
+                .unwrap();
+        }
+        storage
+            .upsert_conversation_preferences("g2", "0xbob", archive_patch(None))
+            .await
+            .unwrap();
+
+        let unarchived = storage.unarchive_for_new_message("g1", "0xALICE").await.unwrap();
+        assert_eq!(unarchived, vec!["0xbob".to_string()]);
+
+        assert!(storage.get_conversation_preferences("g1", "0xalice").await.unwrap().unwrap().archived);
+        assert!(!storage.get_conversation_preferences("g1", "0xbob").await.unwrap().unwrap().archived);
+        assert!(storage.get_conversation_preferences("g1", "0xcarol").await.unwrap().unwrap().archived);
+        assert_eq!(storage.list_archived_groups("0xbob").await.unwrap(), vec!["g2".to_string()]);
+        assert_eq!(storage.list_archived_groups("0xalice").await.unwrap(), vec!["g1".to_string()]);
+    }
+
     #[tokio::test]
     async fn conversation_preferences_partial_merge_and_version() {
         let storage = InMemoryStorage::new();
@@ -1741,6 +1813,7 @@ mod tests {
                     notification_mode: Some("none".to_string()),
                     receipt_mode: None,
                     hide_online_presence: None,
+                    archived: None,
                 },
             )
             .await
@@ -1758,6 +1831,7 @@ mod tests {
                     notification_mode: None,
                     receipt_mode: Some("delivered_only".to_string()),
                     hide_online_presence: Some(true),
+                    archived: None,
                 },
             )
             .await

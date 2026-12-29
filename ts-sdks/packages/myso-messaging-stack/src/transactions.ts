@@ -10,8 +10,10 @@ import type {
 	ClearGroupHandleCallOptions,
 	CreateGroupCallOptions,
 	CreateAgentGroupCallOptions,
+	EnsureAgentOversightCallOptions,
 	InsertGroupDataCallOptions,
 	LeaveCallOptions,
+	RejoinDmCallOptions,
 	RemoveGroupDataCallOptions,
 	RemoveMembersAndRotateKeyCallOptions,
 	RotateEncryptionKeyCallOptions,
@@ -124,6 +126,24 @@ export class MySoMessagingStackTransactions {
 		...options
 	}: LeaveCallOptions & { transaction?: Transaction }): Transaction {
 		transaction.add(this.#call.leave(options));
+		return transaction;
+	}
+
+	/** Creates a Transaction that rejoins a DM the sender left. */
+	rejoinDm({
+		transaction = new Transaction(),
+		...options
+	}: RejoinDmCallOptions & { transaction?: Transaction }): Transaction {
+		transaction.add(this.#call.rejoinDm(options));
+		return transaction;
+	}
+
+	/** Creates a Transaction that gives an agent's owner read oversight of a group. */
+	ensureAgentOversight({
+		transaction = new Transaction(),
+		...options
+	}: EnsureAgentOversightCallOptions & { transaction?: Transaction }): Transaction {
+		transaction.add(this.#call.ensureAgentOversight(options));
 		return transaction;
 	}
 

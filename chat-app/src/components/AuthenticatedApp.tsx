@@ -19,6 +19,7 @@ import {OrganizationChartPane} from './agents/OrganizationChartPane';
 import {useGroupDiscovery} from '../hooks/useGroupDiscovery';
 import {usePaidDmRequests} from '../hooks/usePaidDmRequests';
 import {useGroupActivityOrder} from '../hooks/useGroupActivityOrder';
+import {useArchivedGroups} from '../hooks/useArchivedGroups';
 import {useUserFeed} from '../hooks/useUserFeed';
 import {useRegisterCreateMessageHandler} from '../contexts/CreateMessageContext';
 import {useMobileChatNav} from '../contexts/MobileChatNavContext';
@@ -91,22 +92,37 @@ export function AuthenticatedApp({
     | null
   >(null);
 
+  // Refetch when any chat's newest message changes: a new message unarchives it.
+  const activityKey = useMemo(
+    () => Object.values(activity.latestOrders).reduce((sum, order) => sum + order, 0).toString(),
+    [activity.latestOrders],
+  );
+  const {archived, refresh: refreshArchived} = useArchivedGroups(activityKey);
+
   const sortedGroups = useMemo(
     () =>
-      [...groups].sort((a, b) => {
+      groups.filter((g) => !archived.has(g.groupId.toLowerCase())).sort((a, b) => {
         const ao = activity.latestOrders[a.groupId] ?? 0;
         const bo = activity.latestOrders[b.groupId] ?? 0;
         if (bo !== ao) return bo - ao;
         return (b.createdAt ?? 0) - (a.createdAt ?? 0);
       }),
-    [groups, activity.latestOrders],
+    [groups, activity.latestOrders, archived],
   );
 
   const [selectedUuid, setSelectedUuid] = useState<string | null>(() =>
     getSelectedGroupKey(address),
   );
   const [showCreateModal, setShowCreateModal] = useState(false);
-  const openCreateModal = useCallback(() => setShowCreateModal(true), []);
+  const [createRecipients, setCreateRecipients] = useState<string[] | undefined>(undefined);
+  const openCreateModal = useCallback(() => {
+    setCreateRecipients(undefined);
+    setShowCreateModal(true);
+  }, []);
+  const openAddPeopleToDm = useCallback((members: string[]) => {
+    setCreateRecipients(members);
+    setShowCreateModal(true);
+  }, []);
   useRegisterCreateMessageHandler(openCreateModal);
 
   // --- Agents view state ---------------------------------------------------
@@ -523,6 +539,12 @@ export function AuthenticatedApp({
             <ChatArea
               selectedGroup={selectedGroup}
               onLeaveGroup={handleLeaveGroup}
+              onAddPeopleToDm={openAddPeopleToDm}
+              onGroupArchived={() => {
+                selectGroup(null);
+                void refreshArchived();
+                refreshGroups();
+              }}
               onReadStateChanged={activity.markRead}
               onGroupActivity={
                 selectedGroup
@@ -572,6 +594,7 @@ export function AuthenticatedApp({
           open
           onClose={() => setShowCreateModal(false)}
           onGroupCreated={handleGroupCreated}
+          initialRecipients={createRecipients}
         />
       )}
       <CreateOrganizationDialog

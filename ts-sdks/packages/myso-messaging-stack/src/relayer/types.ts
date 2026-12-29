@@ -433,6 +433,11 @@ export interface ConversationPrefs {
 	receiptMode: ReceiptMode;
 	/** When true, peers must not see you as Online in this group. */
 	hideOnlinePresence: boolean;
+	/**
+	 * Hidden from your inbox only. A new message from someone else clears it, unless the chat
+	 * is muted (`notificationMode: 'none'`).
+	 */
+	archived: boolean;
 	version: number;
 }
 
@@ -447,6 +452,11 @@ export interface PutConversationPrefsParams {
 	notificationMode?: NotificationMode;
 	receiptMode?: ReceiptMode;
 	hideOnlinePresence?: boolean;
+	archived?: boolean;
+}
+
+export interface ListArchivedGroupsParams {
+	signer: Signer;
 }
 
 export interface UserReadStateWire {

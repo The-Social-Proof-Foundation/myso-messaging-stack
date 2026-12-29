@@ -351,6 +351,17 @@ pub trait StorageAdapter: Send + Sync {
         patch: crate::models::ConversationPreferencesPatch,
     ) -> StorageResult<crate::models::ConversationPreferences>;
 
+    /// Groups this wallet archived for itself.
+    async fn list_archived_groups(&self, wallet: &str) -> StorageResult<Vec<String>>;
+
+    /// A new message from `sender` brings the group back for every other member who archived
+    /// it, except members who muted it (`notification_mode = 'none'`). Returns those wallets.
+    async fn unarchive_for_new_message(
+        &self,
+        group_id: &str,
+        sender: &str,
+    ) -> StorageResult<Vec<String>>;
+
     /// Wallets that set `notification_mode = mode` for a group (public groups use it to find
     /// members who asked for every message).
     async fn list_wallets_with_notification_mode(

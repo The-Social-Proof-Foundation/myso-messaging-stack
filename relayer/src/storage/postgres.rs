@@ -947,7 +947,7 @@ impl StorageAdapter for PostgresStorage {
         wallet: &str,
     ) -> StorageResult<Option<ConversationPreferences>> {
         let row = sqlx::query(
-            r#"SELECT notification_mode, receipt_mode, hide_online_presence, version
+            r#"SELECT notification_mode, receipt_mode, hide_online_presence, archived, version
                FROM conversation_preferences
                WHERE group_id = $1 AND wallet = $2"#,
         )
@@ -961,6 +961,7 @@ impl StorageAdapter for PostgresStorage {
             notification_mode: r.get("notification_mode"),
             receipt_mode: r.get("receipt_mode"),
             hide_online_presence: r.get("hide_online_presence"),
+            archived: r.get("archived"),
             version: r.get::<i32, _>("version"),
         }))
     }
@@ -972,7 +973,7 @@ impl StorageAdapter for PostgresStorage {
         patch: ConversationPreferencesPatch,
     ) -> StorageResult<ConversationPreferences> {
         let existing = sqlx::query(
-            "SELECT notification_mode, receipt_mode, hide_online_presence, version FROM conversation_preferences WHERE group_id = $1 AND wallet = $2",
+            "SELECT notification_mode, receipt_mode, hide_online_presence, archived, version FROM conversation_preferences WHERE group_id = $1 AND wallet = $2",
         )
         .bind(group_id)
         .bind(wallet)
@@ -986,6 +987,7 @@ impl StorageAdapter for PostgresStorage {
                     notification_mode: r.get("notification_mode"),
                     receipt_mode: r.get("receipt_mode"),
                     hide_online_presence: r.get("hide_online_presence"),
+                    archived: r.get("archived"),
                     version: r.get::<i32, _>("version"),
                 },
                 true,
@@ -998,6 +1000,7 @@ impl StorageAdapter for PostgresStorage {
             hide_online_presence: patch
                 .hide_online_presence
                 .unwrap_or(base.hide_online_presence),
+            archived: patch.archived.unwrap_or(base.archived),
             version: if had_row {
                 base.version.saturating_add(1)
             } else {
@@ -1007,12 +1010,13 @@ impl StorageAdapter for PostgresStorage {
 
         sqlx::query(
             r#"INSERT INTO conversation_preferences
-                 (group_id, wallet, notification_mode, receipt_mode, hide_online_presence, version, updated_at)
-               VALUES ($1, $2, $3, $4, $5, $6, now())
+                 (group_id, wallet, notification_mode, receipt_mode, hide_online_presence, archived, version, updated_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, now())
                ON CONFLICT (group_id, wallet) DO UPDATE SET
                  notification_mode = EXCLUDED.notification_mode,
                  receipt_mode = EXCLUDED.receipt_mode,
                  hide_online_presence = EXCLUDED.hide_online_presence,
+                 archived = EXCLUDED.archived,
                  version = EXCLUDED.version,
                  updated_at = now()"#,
         )
@@ -1021,12 +1025,44 @@ impl StorageAdapter for PostgresStorage {
         .bind(&next.notification_mode)
         .bind(&next.receipt_mode)
         .bind(next.hide_online_presence)
+        .bind(next.archived)
         .bind(next.version)
         .execute(&self.pool)
         .await
         .map_err(|e| StorageError::OperationFailed(e.to_string()))?;
 
         Ok(next)
+    }
+
+    async fn list_archived_groups(&self, wallet: &str) -> StorageResult<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT group_id FROM conversation_preferences WHERE wallet = $1 AND archived ORDER BY group_id",
+        )
+        .bind(wallet)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StorageError::OperationFailed(e.to_string()))?;
+        Ok(rows.into_iter().map(|r| r.get("group_id")).collect())
+    }
+
+    async fn unarchive_for_new_message(
+        &self,
+        group_id: &str,
+        sender: &str,
+    ) -> StorageResult<Vec<String>> {
+        let rows = sqlx::query(
+            r#"UPDATE conversation_preferences
+               SET archived = FALSE, version = version + 1, updated_at = now()
+               WHERE group_id = $1 AND lower(wallet) <> lower($2)
+                 AND archived AND notification_mode <> 'none'
+               RETURNING wallet"#,
+        )
+        .bind(group_id)
+        .bind(sender)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StorageError::OperationFailed(e.to_string()))?;
+        Ok(rows.into_iter().map(|r| r.get("wallet")).collect())
     }
 
     async fn list_wallets_with_notification_mode(

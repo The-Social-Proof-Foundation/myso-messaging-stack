@@ -286,6 +286,22 @@ export interface LeaveCallOptions {
 	groupId: string | TransactionArgument;
 }
 
+export interface RejoinDmCallOptions {
+	/** Object ID or TransactionArgument for the DM's PermissionedGroup<Messaging> */
+	groupId: string | TransactionArgument;
+	/** The other person in the DM */
+	peer: string;
+}
+
+export interface EnsureAgentOversightCallOptions {
+	/** Object ID or TransactionArgument for the PermissionedGroup<Messaging> */
+	groupId: string | TransactionArgument;
+	/** Platform object the agent acts under */
+	platformId: string;
+	/** The agent owner's MemoryAccount */
+	memoryAccountId: string;
+}
+
 // === Top-level Imperative Options (add signer) ===
 
 /** Options for creating a group (imperative) */

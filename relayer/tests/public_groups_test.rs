@@ -727,6 +727,7 @@ async fn push_recipients_follow_each_members_notification_mode() {
                     notification_mode: Some(mode.into()),
                     receipt_mode: None,
                     hide_online_presence: None,
+                    archived: None,
                 },
             )
             .await

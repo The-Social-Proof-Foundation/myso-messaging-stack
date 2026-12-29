@@ -210,6 +210,7 @@ mod tests {
                     notification_mode: None,
                     receipt_mode: None,
                     hide_online_presence: Some(true),
+                    archived: None,
                 },
             )
             .await

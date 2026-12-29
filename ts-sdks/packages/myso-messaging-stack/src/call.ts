@@ -9,7 +9,7 @@ import type { MySoGroupsCall } from '@socialproof/myso-groups';
 import type { EnvelopeEncryption } from './encryption/envelope-encryption.js';
 import * as messaging from './contracts/messaging/messaging.js';
 import * as paidMessagingPolicy from './contracts/messaging/paid_messaging_policy.js';
-import type { MySoMessagingStackDerive } from './derive.js';
+import { dmUuid, type MySoMessagingStackDerive } from './derive.js';
 import { MySoMessagingStackClientError } from './error.js';
 import {
 	formatEncryptedGroupName,
@@ -21,11 +21,13 @@ import type {
 	ClearGroupHandleCallOptions,
 	CreateGroupCallOptions,
 	CreateAgentGroupCallOptions,
+	EnsureAgentOversightCallOptions,
 	GroupAndMessageLogArgs,
 	GroupAndMessageLogRef,
 	InsertGroupDataCallOptions,
 	LeaveCallOptions,
 	MySoMessagingStackPackageConfig,
+	RejoinDmCallOptions,
 	RemoveGroupDataCallOptions,
 	RemoveMembersAndRotateKeyCallOptions,
 	RotateEncryptionKeyCallOptions,
@@ -129,7 +131,7 @@ export class MySoMessagingStackCall {
 	createGroup(options: CreateGroupCallOptions & { sender: string }) {
 		return async (tx: Transaction) => {
 			const { uuid, encryptedDek } = await this.#encryption.generateGroupDEK(
-				options?.uuid,
+				options?.uuid ?? defaultGroupUuid(options.sender, options?.initialMembers),
 				this.#createReaders(options.sender, options?.initialMembers),
 			);
 			const initialMembers = this.#buildAddressVecSet(tx, options?.initialMembers ?? []);
@@ -196,7 +198,7 @@ export class MySoMessagingStackCall {
 	createAndShareGroup(options: CreateGroupCallOptions & { sender: string }) {
 		return async (tx: Transaction) => {
 			const { uuid, encryptedDek } = await this.#encryption.generateGroupDEK(
-				options?.uuid,
+				options?.uuid ?? defaultGroupUuid(options.sender, options?.initialMembers),
 				this.#createReaders(options.sender, options?.initialMembers),
 			);
 			const groupManagerId = this.#derive.groupManagerId();
@@ -298,7 +300,8 @@ export class MySoMessagingStackCall {
 		options: CreateAgentGroupCallOptions & { sender?: string },
 	): Promise<messaging.CreateAgentGroupArguments> {
 		const { uuid, encryptedDek } = await this.#encryption.generateGroupDEK(
-			options?.uuid,
+			options?.uuid ??
+				(options.room ? undefined : defaultGroupUuid(options.sender, options?.initialMembers)),
 			this.#createReaders(options.sender, options?.initialMembers),
 		);
 		return {
@@ -340,7 +343,7 @@ export class MySoMessagingStackCall {
 				return;
 			}
 			const { uuid, encryptedDek } = await this.#encryption.generateGroupDEK(
-				options?.uuid,
+				options?.uuid ?? defaultGroupUuid(options.sender, options?.initialMembers),
 				this.#createReaders(options.sender, options?.initialMembers),
 			);
 			return tx.add(
@@ -521,6 +524,49 @@ export class MySoMessagingStackCall {
 				}),
 			);
 		};
+	}
+
+	/**
+	 * Rejoins a DM the sender left. Only the DM's two people can rejoin, and only
+	 * when neither has blocked the other.
+	 */
+	rejoinDm(options: RejoinDmCallOptions) {
+		return (tx: Transaction) =>
+			tx.add(
+				messaging.rejoinDm({
+					package: this.#packageConfig.latestPackageId,
+					arguments: {
+						version: this.#packageConfig.versionId,
+						groupLeaver: this.#derive.groupLeaverId(),
+						groupManager: this.#derive.groupManagerId(),
+						blockList: this.#packageConfig.blockListRegistryId,
+						group: options.groupId,
+						peer: options.peer,
+					},
+				}),
+			);
+	}
+
+	/**
+	 * Sent by an agent before it first acts in a group someone else added it to:
+	 * gives its owner read access and limits the agent to agent rights.
+	 */
+	ensureAgentOversight(options: EnsureAgentOversightCallOptions) {
+		return (tx: Transaction) =>
+			tx.add(
+				messaging.ensureAgentOversight({
+					package: this.#packageConfig.latestPackageId,
+					arguments: {
+						version: this.#packageConfig.versionId,
+						groupLeaver: this.#derive.groupLeaverId(),
+						blockList: this.#packageConfig.blockListRegistryId,
+						platform: options.platformId,
+						memoryConfig: this.#packageConfig.memoryConfigId,
+						memoryAccount: options.memoryAccountId,
+						group: options.groupId,
+					},
+				}),
+			);
 	}
 
 	// === Metadata Functions ===
@@ -894,4 +940,20 @@ export class MySoMessagingStackCall {
 			typeArguments: ['address'],
 		});
 	}
+}
+
+/**
+ * A chat with exactly one other person is that pair's DM and must use {@link dmUuid}
+ * (the contract aborts otherwise). Any other chat gets a random uuid.
+ */
+function defaultGroupUuid(
+	sender: string | undefined,
+	initialMembers: readonly string[] | undefined,
+): string | undefined {
+	if (!sender) return undefined;
+	const self = sender.toLowerCase();
+	const peers = [...new Set((initialMembers ?? []).map((m) => m.toLowerCase()))].filter(
+		(m) => m !== self,
+	);
+	return peers.length === 1 ? dmUuid(sender, peers[0]!) : undefined;
 }

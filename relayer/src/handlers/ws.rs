@@ -44,6 +44,13 @@ pub async fn ws_handler(
         .authorized_group
         .clone()
         .expect("ws auth sets authorized_group");
+    crate::services::agent_owner::gate_agent(
+        state.membership_store.as_ref(),
+        &group_id,
+        &auth.sender_address,
+    )
+    .await
+    .map_err(axum::response::IntoResponse::into_response)?;
     let after_order = query.after_order.unwrap_or(0);
     let sender = auth.sender_address.clone();
     let ping_interval = Duration::from_secs(state.ws_ping_interval_secs);

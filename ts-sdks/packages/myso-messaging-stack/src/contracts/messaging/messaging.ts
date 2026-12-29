@@ -872,6 +872,101 @@ export function leave(options: LeaveOptions) {
 			arguments: normalizeMoveArguments(options.arguments, argumentsTypes, parameterNames),
 		});
 }
+export interface RejoinDmArguments {
+	version: RawTransactionArgument<string>;
+	groupLeaver: RawTransactionArgument<string>;
+	groupManager: RawTransactionArgument<string>;
+	blockList: RawTransactionArgument<string>;
+	group: RawTransactionArgument<string>;
+	peer: RawTransactionArgument<string>;
+}
+export interface RejoinDmOptions {
+	package?: string;
+	arguments:
+		| RejoinDmArguments
+		| [
+				version: RawTransactionArgument<string>,
+				groupLeaver: RawTransactionArgument<string>,
+				groupManager: RawTransactionArgument<string>,
+				blockList: RawTransactionArgument<string>,
+				group: RawTransactionArgument<string>,
+				peer: RawTransactionArgument<string>,
+		  ];
+}
+/**
+ * Rejoins a DM the caller left. The caller must be one of its two people (`peer`
+ * is the other one), not already a member, and neither may have blocked the
+ * other. `GroupLeaver` grants back the DM's member rights, never admin.
+ */
+export function rejoinDm(options: RejoinDmOptions) {
+	const packageAddress = options.package ?? '@local-pkg/messaging';
+	const argumentsTypes = [null, null, null, null, null, 'address'] satisfies (string | null)[];
+	const parameterNames = ['version', 'groupLeaver', 'groupManager', 'blockList', 'group', 'peer'];
+	return (tx: Transaction) =>
+		tx.moveCall({
+			package: packageAddress,
+			module: 'messaging',
+			function: 'rejoin_dm',
+			arguments: normalizeMoveArguments(options.arguments, argumentsTypes, parameterNames),
+		});
+}
+export interface EnsureAgentOversightArguments {
+	version: RawTransactionArgument<string>;
+	groupLeaver: RawTransactionArgument<string>;
+	blockList: RawTransactionArgument<string>;
+	platform: RawTransactionArgument<string>;
+	memoryConfig: RawTransactionArgument<string>;
+	memoryAccount: RawTransactionArgument<string>;
+	group: RawTransactionArgument<string>;
+}
+export interface EnsureAgentOversightOptions {
+	package?: string;
+	arguments:
+		| EnsureAgentOversightArguments
+		| [
+				version: RawTransactionArgument<string>,
+				groupLeaver: RawTransactionArgument<string>,
+				blockList: RawTransactionArgument<string>,
+				platform: RawTransactionArgument<string>,
+				memoryConfig: RawTransactionArgument<string>,
+				memoryAccount: RawTransactionArgument<string>,
+				group: RawTransactionArgument<string>,
+		  ];
+}
+/**
+ * Called by an agent before it first sends or reads in a group someone else added
+ * it to. Gives the agent's owner read access and cuts the agent down to agent
+ * rights (send and read). Safe to repeat.
+ */
+export function ensureAgentOversight(options: EnsureAgentOversightOptions) {
+	const packageAddress = options.package ?? '@local-pkg/messaging';
+	const argumentsTypes = [
+		null,
+		null,
+		null,
+		null,
+		null,
+		null,
+		null,
+		'0x2::clock::Clock',
+	] satisfies (string | null)[];
+	const parameterNames = [
+		'version',
+		'groupLeaver',
+		'blockList',
+		'platform',
+		'memoryConfig',
+		'memoryAccount',
+		'group',
+	];
+	return (tx: Transaction) =>
+		tx.moveCall({
+			package: packageAddress,
+			module: 'messaging',
+			function: 'ensure_agent_oversight',
+			arguments: normalizeMoveArguments(options.arguments, argumentsTypes, parameterNames),
+		});
+}
 export interface ArchiveGroupArguments {
 	version: RawTransactionArgument<string>;
 	group: RawTransactionArgument<string>;

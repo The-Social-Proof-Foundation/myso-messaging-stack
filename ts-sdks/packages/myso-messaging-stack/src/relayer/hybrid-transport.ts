@@ -29,6 +29,7 @@ import type {
 	PostPresenceParams,
 	PostPushTokenParams,
 	PutConversationPrefsParams,
+	ListArchivedGroupsParams,
 	PutUserReadStateParams,
 	PutUserReadStateResult,
 	RelayerMessage,
@@ -196,6 +197,10 @@ export class HybridRelayerTransport implements RelayerTransport {
 
 	putConversationPrefs(params: PutConversationPrefsParams): Promise<ConversationPrefs> {
 		return this.#http.putConversationPrefs(params);
+	}
+
+	listArchivedGroups(params: ListArchivedGroupsParams): Promise<string[]> {
+		return this.#http.listArchivedGroups(params);
 	}
 
 	getUserReadState(params: GetUserReadStateParams): Promise<UserReadStateWire> {

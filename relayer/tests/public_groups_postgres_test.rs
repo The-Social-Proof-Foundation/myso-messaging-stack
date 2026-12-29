@@ -233,6 +233,7 @@ async fn mentions_notification_mode_is_stored_and_listed() {
                     notification_mode: Some(mode.to_string()),
                     receipt_mode: None,
                     hide_online_presence: None,
+                    archived: None,
                 },
             )
             .await

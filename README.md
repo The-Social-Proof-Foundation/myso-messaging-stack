@@ -65,6 +65,10 @@ The MySocial Messaging Stack tooling is infrastructure for building encrypted, p
 
 The messaging architecture moves delivery logistics off-chain to a relayer, highly optimizing the total cost while preserving E2E encryption and sender verification. The relayer acts as a delivery operator for message routing and ordering; for applications that require verifiable delivery, you can adapt the available relayer template to run inside an [Enclave](https://docs.mysocial.network/guides/developer/cryptography/nautilus). See [Security](./Security.md) for the full trust model.
 
+### One relayer for now
+
+MySocial currently runs a single shared relayer, so every app sees the same conversations and messages for a wallet. Membership, permissions, blocks and paid-message escrow live on chain, and messages are end-to-end encrypted, so the relayer stores and delivers ciphertext it can't read. Federation between relayers isn't supported yet. If you want to run your own relayer for your platform, reach out to the team on [Telegram](https://t.me/myso_community).
+
 ## Dependencies
 
 - [**@socialproof/myso-groups**](https://github.com/the-social-proof-foundation/myso-groups): generic on-chain permissioned groups library for verifiable on-chain group governance

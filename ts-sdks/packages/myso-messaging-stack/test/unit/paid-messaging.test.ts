@@ -11,6 +11,7 @@ import { Transaction } from '@socialproof/myso/transactions';
 import { describe, expect, it } from 'vitest';
 
 import { mysoMessagingStack } from '../../src/client.js';
+import { dmUuid } from '../../src/derive.js';
 import {
 	createPaidMessagingClient,
 	PAID_MSG_NO_PLATFORM_FEE_RECIPIENT,
@@ -227,7 +228,7 @@ describe('PaidMessagingClient builders', () => {
 		expect(groupArg?.$kind === 'NestedResult' || groupArg?.$kind === 'Result').toBe(true);
 	});
 
-	it('buildOpenPaidDm generates a UUID when omitted', () => {
+	it('buildOpenPaidDm uses the pair DM uuid when omitted', () => {
 		const first = paid.buildOpenPaidDm({
 			sender: SENDER,
 			recipient: RECIPIENT,
@@ -241,10 +242,9 @@ describe('PaidMessagingClient builders', () => {
 			creatorMemoryAccountId: CREATOR_MEMORY_ACCOUNT,
 		});
 
-		expect(first.uuid).toBeTruthy();
-		expect(second.uuid).toBeTruthy();
-		expect(first.uuid).not.toBe(second.uuid);
-		expect(first.groupId).not.toBe(second.groupId);
+		expect(first.uuid).toBe(dmUuid(SENDER, RECIPIENT));
+		expect(second.uuid).toBe(first.uuid);
+		expect(second.groupId).toBe(first.groupId);
 	});
 
 	it('buildReplyAndClaimSettled targets reply_to_paid_message_claim_settled with ecosystem treasury object', () => {

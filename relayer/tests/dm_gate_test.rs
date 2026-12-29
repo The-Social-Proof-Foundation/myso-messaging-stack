@@ -140,6 +140,25 @@ fn dm_membership(group_id: &str) -> Arc<dyn MembershipStore> {
     store as Arc<dyn MembershipStore>
 }
 
+/// A canonical DM as the contract makes it: both people hold the same DM rights, whoever
+/// created it (`messaging::grant_dm_participant_permissions`).
+fn symmetric_dm_membership(group_id: &str) -> Arc<dyn MembershipStore> {
+    let store = Arc::new(InMemoryMembershipStore::new());
+    for member in [ED25519_ADDRESS, RECIPIENT] {
+        store.add_member(
+            group_id,
+            member,
+            vec![
+                MessagingPermission::MessagingSender,
+                MessagingPermission::MessagingReader,
+                MessagingPermission::MessagingEditor,
+                MessagingPermission::MessagingDeleter,
+            ],
+        );
+    }
+    store as Arc<dyn MembershipStore>
+}
+
 /// Mocks `GET /social-graph/check/{follower}/{followee}`.
 async fn mock_follow_check(server: &MockServer, follower: &str, followee: &str, following: bool) {
     Mock::given(method("GET"))
@@ -748,4 +767,26 @@ async fn follow_cache_refreshes_from_chain_event_without_http() {
     // UnfollowEvent flips it back.
     gate.apply_follow_update(ED25519_ADDRESS, RECIPIENT, false);
     assert!(!gate.is_following(ED25519_ADDRESS, RECIPIENT).await.unwrap());
+}
+
+/// `openOrCreateDm` only opens the chat: an empty DM (whoever created it, here the recipient
+/// first) still makes the first free message to a paid recipient pay.
+#[tokio::test]
+async fn opened_dm_does_not_bypass_the_paid_gate() {
+    let social = MockServer::start().await;
+    mock_follow_check(&social, RECIPIENT, ED25519_ADDRESS, false).await;
+    mock_policy(&social, RECIPIENT, Some((true, Some(100)))).await;
+
+    let group_id = "0xgroup_opened_dm";
+    let config = gate_config(&social.uri());
+    let app = create_gate_test_app(&config, symmetric_dm_membership(group_id));
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(signed_message_request(group_id))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(response_json(response).await["code"], "PAYMENT_REQUIRED");
 }

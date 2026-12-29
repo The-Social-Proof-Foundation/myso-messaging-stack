@@ -73,6 +73,10 @@ import {
 interface ChatAreaProps {
   selectedGroup: StoredGroup | null;
   onLeaveGroup?: () => void;
+  /** "Add people" in a DM: open a new group with these members preselected. */
+  onAddPeopleToDm?: (members: string[]) => void;
+  /** The chat was archived (for everyone, or for you only in a DM). */
+  onGroupArchived?: () => void;
   /** Called after the read watermark advances — clears the sidebar badge. */
   onReadStateChanged?: (groupId: string) => void;
   /** Called when a message is sent or received in the open thread. */
@@ -155,6 +159,8 @@ function lastNonDeletedIndex(messages: PackTimelineMessage[]): number {
 export function ChatArea({
   selectedGroup,
   onLeaveGroup,
+  onAddPeopleToDm,
+  onGroupArchived,
   onReadStateChanged,
   onGroupActivity,
   receiptApplyRef,
@@ -214,6 +220,8 @@ export function ChatArea({
       key={selectedGroup.uuid}
       group={selectedGroup}
       onLeaveGroup={onLeaveGroup}
+      onAddPeopleToDm={onAddPeopleToDm}
+      onGroupArchived={onGroupArchived}
       onReadStateChanged={onReadStateChanged}
       onGroupActivity={onGroupActivity}
       receiptApplyRef={receiptApplyRef}
@@ -379,6 +387,8 @@ function ChatHeader({
 function ChatView({
   group,
   onLeaveGroup,
+  onAddPeopleToDm,
+  onGroupArchived,
   onReadStateChanged,
   onGroupActivity,
   receiptApplyRef,
@@ -391,6 +401,8 @@ function ChatView({
 }: Readonly<{
   group: StoredGroup;
   onLeaveGroup?: () => void;
+  onAddPeopleToDm?: (members: string[]) => void;
+  onGroupArchived?: () => void;
   onReadStateChanged?: (groupId: string) => void;
   onGroupActivity?: (order: number) => void;
   receiptApplyRef?: MutableRefObject<
@@ -1493,6 +1505,8 @@ function ChatView({
         }}
         onlineMembers={onlineMembers}
         onLeaveGroup={handleLeave}
+        onAddPeopleToDm={onAddPeopleToDm}
+        onGroupArchived={onGroupArchived}
         leaving={leaving}
         leaveError={leaveError}
         photoFor={photoFor}

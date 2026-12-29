@@ -109,6 +109,19 @@ pub async fn auth_middleware(
         );
     }
 
+    // Sends are gated in `create_message` (MLS commits stay exempt there).
+    if method == Method::GET {
+        if let Err(err) = crate::services::agent_owner::gate_agent(
+            state.membership_store.as_ref(),
+            &group_id,
+            &auth_context.sender_address,
+        )
+        .await
+        {
+            return axum::response::IntoResponse::into_response(err);
+        }
+    }
+
     let mut request = Request::from_parts(parts, Body::from(body_bytes));
     request.extensions_mut().insert(auth_context);
     next.run(request).await

@@ -6,11 +6,13 @@
 
 pub mod account_age;
 pub mod agent_group_detector;
+pub mod agent_owner;
 pub mod geoip;
 pub mod mls_store;
 pub mod attribution_verify;
 pub mod begin_chat_notify;
 pub mod block_check;
+pub mod dm_pair;
 pub mod event_parser;
 pub mod membership_sync;
 pub mod message_gate;

@@ -397,6 +397,10 @@ pub fn build_router(app_state: AppState, auth_state: AuthState, config: &Config)
                 .put(notification_push::put_notification_prefs),
         )
         .route("/messaging/dm-gate", get(dm_gate::get_dm_gate))
+        .route(
+            "/users/archived-groups",
+            get(group_features::list_archived_groups),
+        )
         .route("/mls/key-packages", post(crate::handlers::mls::put_key_packages))
         .route("/mls/key-packages/claim", post(crate::handlers::mls::claim_key_packages))
         .route("/mls/welcomes", get(crate::handlers::mls::take_welcomes))

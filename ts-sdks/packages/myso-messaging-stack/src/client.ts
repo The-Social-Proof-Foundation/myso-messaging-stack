@@ -104,6 +104,7 @@ import type {
 	ClearGroupHandleOptions,
 	CreateGroupOptions,
 	CreateAgentGroupCallOptions,
+	EnsureAgentOversightCallOptions,
 	GroupRef,
 	InsertGroupDataOptions,
 	LeaveOptions,
@@ -111,6 +112,7 @@ import type {
 	MySoMessagingStackCompatibleClient,
 	MySoMessagingStackEncryptionOptions,
 	MySoMessagingStackPackageConfig,
+	RejoinDmCallOptions,
 	RemoveGroupDataOptions,
 	RemoveMembersAndRotateKeyOptions,
 	RotateEncryptionKeyOptions,
@@ -118,6 +120,7 @@ import type {
 	SetGroupHandleOptions,
 } from './types.js';
 import { MySoMessagingStackCall } from './call.js';
+import { dmUuid } from './derive.js';
 import { MySoMessagingStackTransactions } from './transactions.js';
 import { MySoMessagingStackBCS } from './bcs.js';
 import { MySoMessagingStackDerive } from './derive.js';
@@ -1813,6 +1816,7 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 		notificationMode?: NotificationMode;
 		receiptMode?: ReceiptMode;
 		hideOnlinePresence?: boolean;
+		archived?: boolean;
 	}): Promise<ConversationPrefs> {
 		const { groupId } = this.derive.resolveGroupRef(options.groupRef);
 		return this.transport.putConversationPrefs({
@@ -1821,7 +1825,14 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 			notificationMode: options.notificationMode,
 			receiptMode: options.receiptMode,
 			hideOnlinePresence: options.hideOnlinePresence,
+			archived: options.archived,
 		});
+	}
+
+	/** Groups the signer archived for itself; hide them from the inbox. */
+	async listArchivedGroups(options: { signer: Signer }): Promise<Set<string>> {
+		const ids = await this.transport.listArchivedGroups({ signer: options.signer });
+		return new Set(ids.map((id) => id.toLowerCase()));
 	}
 
 	/**
@@ -2273,7 +2284,12 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 		 */
 		contentEnvelopeV2?: boolean;
 	}) {
-		const uuid = callOptions.uuid ?? globalThis.crypto.randomUUID();
+		const sender = signer.toMySoAddress();
+		const peers = [...new Set((callOptions.initialMembers ?? []).map((m) => m.toLowerCase()))].filter(
+			(m) => m !== sender.toLowerCase(),
+		);
+		const uuid =
+			callOptions.uuid ?? (peers.length === 1 ? dmUuid(sender, peers[0]!) : globalThis.crypto.randomUUID());
 		const result = await this.#executeTransaction(
 			this.tx.createAndShareGroup({
 				transaction,
@@ -2356,6 +2372,82 @@ export class MySoMessagingStackClient<TApproveContext = void> {
 			signer,
 			'leave group',
 		);
+	}
+
+	/** Rejoins a DM the signer left (see {@link MySoMessagingStackCall.rejoinDm}). */
+	async rejoinDm({
+		signer,
+		transaction,
+		...callOptions
+	}: RejoinDmCallOptions & { signer: Signer; transaction?: Transaction }) {
+		return this.#executeTransaction(
+			this.tx.rejoinDm({ transaction, ...callOptions }),
+			signer,
+			'rejoin DM',
+		);
+	}
+
+	/**
+	 * Gives the agent's owner read oversight of a group before the agent first acts in it.
+	 * The signer must be the agent. Safe to repeat; the relayer refuses an agent's reads and
+	 * sends (403 `agent_oversight_required`) until this has run.
+	 */
+	async ensureAgentOversight({
+		signer,
+		transaction,
+		...callOptions
+	}: EnsureAgentOversightCallOptions & { signer: Signer; transaction?: Transaction }) {
+		return this.#executeTransaction(
+			this.tx.ensureAgentOversight({ transaction, ...callOptions }),
+			signer,
+			'ensure agent oversight',
+		);
+	}
+
+	/**
+	 * Opens the one DM between the signer and `peer`, creating it if neither has yet and
+	 * rejoining it if the signer left. When both people create it at once, the second
+	 * transaction aborts and this opens the DM the other one made.
+	 *
+	 * This never sends anything: a first message to someone with paid messaging on still has
+	 * to pay through the usual send path.
+	 */
+	async openOrCreateDm(
+		options: {
+			signer: Signer;
+			peer: string;
+		} & Omit<CreateGroupOptions, 'signer' | 'uuid' | 'initialMembers'>,
+	): Promise<{ uuid: string; groupId: string; created: boolean }> {
+		const { signer, peer, ...createOptions } = options;
+		const me = signer.toMySoAddress();
+		if (normalizeMySoAddress(me) === normalizeMySoAddress(peer)) {
+			throw new MySoMessagingStackClientError('Cannot open a DM with yourself');
+		}
+		const uuid = dmUuid(me, peer);
+		const groupId = this.derive.groupId({ uuid });
+
+		const openExisting = async () => {
+			const readers = await this.#onChainReaders(groupId);
+			if (!readers.has(normalizeMySoAddress(me).toLowerCase())) {
+				await this.rejoinDm({ signer, groupId, peer });
+				this.#readersCache.delete(groupId.toLowerCase());
+			}
+			return { uuid, groupId, created: false };
+		};
+
+		if (await this.#objectExists(groupId)) return openExisting();
+		try {
+			await this.createAndShareGroup({ ...createOptions, signer, uuid, initialMembers: [peer] });
+			return { uuid, groupId, created: true };
+		} catch (error) {
+			if (await this.#objectExists(groupId)) return openExisting();
+			throw error;
+		}
+	}
+
+	async #objectExists(objectId: string): Promise<boolean> {
+		const { objects } = await this.#client.core.getObjects({ objectIds: [objectId] });
+		return objects.length > 0 && !(objects[0] instanceof Error);
 	}
 
 	// === Archive Methods ===

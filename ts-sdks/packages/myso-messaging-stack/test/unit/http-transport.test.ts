@@ -860,6 +860,7 @@ describe('HTTPRelayerTransport', () => {
 				notificationMode: 'all',
 				receiptMode: 'full',
 				hideOnlinePresence: false,
+				archived: false,
 				version: 1,
 			});
 		});
